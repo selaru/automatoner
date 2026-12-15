@@ -273,6 +273,31 @@ def job_log(job_id: str, offset: int = 0) -> dict[str, Any]:
     return {"text": text, "offset": new}
 
 
+class PredictIn(BaseModel):
+    records: list[dict[str, Any]]
+
+
+@router.get("/jobs/{job_id}/predict")
+def predict_sample(job_id: str) -> dict[str, Any]:
+    """A typical record for this model, to edit and score."""
+    from .. import predict
+    try:
+        return {"record": predict.sample_record(job_id)}
+    except ValueError as e:
+        raise _bad(e)
+
+
+@router.post("/jobs/{job_id}/predict")
+def predict_records(job_id: str, body: PredictIn) -> dict[str, Any]:
+    from .. import predict
+    if len(body.records) > predict.MAX_RECORDS:
+        raise HTTPException(400, f"at most {predict.MAX_RECORDS} records per request; score files with `automatoner predict`")
+    try:
+        return {"results": predict.score_records(job_id, body.records)}
+    except ValueError as e:
+        raise _bad(e)
+
+
 # --- exports -----------------------------------------------------------------------------------
 
 @router.get("/jobs/{job_id}/exports")

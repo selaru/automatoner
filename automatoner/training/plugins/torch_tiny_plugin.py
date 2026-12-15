@@ -36,6 +36,7 @@ class TorchTinyPlugin:
                 field_("hidden", "Hidden size", "int", 16, min=4, max=256),
                 field_("contamination", "Expected anomaly share", "float", 0.02, min=0.001, max=0.4, help="Places the alert threshold when there are no labels."),
                 field_("train_on_normal_only", "Train on normal rows only", "bool", True),
+                *tc.decision_fields(anomaly=True),
                 field_("device", "Device", "select", "auto", options=["auto", "cpu", "cuda", "mps"], advanced=True),
                 field_("seed", "Random seed", "int", 42, advanced=True)]
 
@@ -111,17 +112,18 @@ class TorchTinyPlugin:
                 return scorer(torch.tensor(X)).numpy().reshape(-1)
 
         raw_tr = raw_fn(spec.transform(fit_df))
-        y_valid = valid[label].to_numpy() if (valid is not None and label) else None
-        thr = tc.threshold_by_f1(raw_fn(spec.transform(valid)), y_valid) if y_valid is not None else None
-        meta: dict[str, Any] = {"threshold_source": "best F1 on the validation split"}
+        raw = {name: (raw_fn(spec.transform(df)), df[label].to_numpy() if label else None)
+               for name, df in (("valid", valid), ("test", test)) if df is not None}
+        thr, source = tc.anomaly_threshold(cfg, *raw.get("valid", (None, None)))
         if thr is None:
             thr = float(np.quantile(raw_tr, 1 - float(cfg.get("contamination", 0.02))))
-            meta["threshold_source"] = "contamination quantile on training scores"
+            source = "contamination quantile on training scores"
+        meta: dict[str, Any] = {"threshold_source": source}
+        points = tc.anomaly_points(raw, thr, source)
+        if points:
+            meta["operating_points"] = points
         lo, hi = tc.calibrate(raw_tr, thr)
-        metrics = {}
-        for name, df in (("valid", valid), ("test", test)):
-            if df is not None:
-                metrics[name] = tc.anomaly_metrics(raw_fn(spec.transform(df)), df[label].to_numpy() if label else None, thr)
+        metrics = {name: tc.anomaly_metrics(scores, y, thr) for name, (scores, y) in raw.items()}
         inference = {"mode": "anomaly", "onnx_output": "scores", "raw_sign": 1.0, "lo": lo, "hi": hi,
                      "threshold": 0.5, "threshold_raw": thr}
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import importlib
 
-_MODULES = ["tabular_exporters", "llm_exporters", "needle_exporters", "coreml_exporter"]
+_MODULES = ["tabular_exporters", "waf_exporters", "llm_exporters", "needle_exporters", "coreml_exporter"]
 
 
 def all_exporters():

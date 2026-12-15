@@ -173,6 +173,14 @@ def build_server(policy: Policy | None = None) -> MCPServer:
         """Where a finished export is on disk, its files and a command to try it."""
         return ops.export_result(export_id)
 
+    @tool(annotations=RO)
+    def score_records(job_id: str, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Score up to 200 records with a finished tabular job. Each record is an object keyed by the model's feature columns (see get_dataset). Returns label or anomaly score, whether it is flagged, and the reason for each flag."""
+        from . import predict
+        if len(records) > 200:
+            raise ValueError("at most 200 records per call")
+        return predict.score_records(job_id, records)
+
     if policy.read_only:
         return server
 
@@ -211,13 +219,19 @@ def build_server(policy: Policy | None = None) -> MCPServer:
         return ops.start_download(model_id)
 
     @tool(annotations=WRITE)
-    def add_dataset_from_file(path: str, name: str, category: str, label_column: str | None = None) -> dict[str, Any]:
-        """Import a CSV, TSV, Parquet, JSON or JSONL file (or a zip with audio and a JSONL) as a dataset. The path must be inside the inbox or an allowed folder; a bare file name means the inbox. Returns the dataset summary: check status and errors."""
-        return ops.add_dataset_file(check_path(policy, path), name, category, label_column)
+    def add_dataset_from_file(path: str, name: str, category: str, label_column: str | None = None, split_by: str | None = None,
+                              time_column: str | None = None, group_column: str | None = None, log_source: str | None = None,
+                              labels_path: str | None = None, default_label: str | None = None) -> dict[str, Any]:
+        """Import a CSV, TSV, Parquet, JSON or JSONL file (or a zip with audio and a JSONL) as a dataset. The path must be inside the inbox or an allowed folder; a bare file name means the inbox. split_by is random (default), time (needs time_column) or group (needs group_column: all rows of one client stay in one split). To build a tabular dataset from request logs, set log_source to waf, alb or requests: each row becomes one client IP in one minute; a classifier then needs labels_path (CSV with columns ip,label) and default_label for every other IP. Returns the dataset summary: check status and errors."""
+        opts: dict[str, Any] = {k: v for k, v in (("split_by", split_by), ("time_column", time_column), ("group_column", group_column), ("default_label", default_label)) if v}
+        if log_source:
+            opts["featurizer"] = {"source": log_source}
+        return ops.add_dataset_file(check_path(policy, path), name, category, label_column, opts,
+                                    labels_path=check_path(policy, labels_path) if labels_path else None)
 
     @tool(annotations=NET)
     def generate_dataset(name: str, category: str, spec: dict[str, Any], provider: str | None = None, model: str | None = None) -> dict[str, Any]:
-        """Generate a synthetic dataset. For tabular categories, spec is a simulator description (columns with kind and anomaly settings, rows, anomaly_rate) and needs no LLM. Other categories need an LLM (provider ollama, anthropic, gemini, openai or openrouter) and spec such as {labels, per_label} for text_classification or {tools, total} for tool_calling. Returns task_id and dataset_id."""
+        """Generate a synthetic dataset. For tabular categories, spec is a simulator description (columns with kind and anomaly settings, rows, anomaly_rate) and needs no LLM; {"kind": "traffic", "actors": {"shopper": 300, "scraper": 5, ...}} instead simulates web request logs of shoppers and bots and builds per-client rows from them. Other categories need an LLM (provider ollama, anthropic, gemini, openai or openrouter) and spec such as {labels, per_label} for text_classification or {tools, total} for tool_calling. Returns task_id and dataset_id."""
         if len(json.dumps(spec)) > policy.max_spec_bytes:
             raise ValueError("spec is too large")
         n = ops.generation_size(category, spec)

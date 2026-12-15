@@ -92,10 +92,10 @@ Keys are stored on this computer only, in the data folder, readable by your user
 ## How it works
 
 1. **Models.** Nine categories (tabular anomaly, tabular classification, text classification, extraction, tool calling, text to JSON, speech, embeddings, vision). Nothing downloads until you press Download. Models go to the normal Hugging Face cache, so other tools reuse them. Add a Hugging Face token in Settings for gated models.
-2. **Datasets.** Upload CSV, Parquet, JSON or JSONL (or a zip with audio), pull a Hugging Face dataset, or generate one. Generators: a tabular simulator (no LLM needed), and LLM writers for text classification, tool calls and text-to-JSON using Ollama, Claude, Gemini, OpenAI or OpenRouter. Every dataset is validated, de-duplicated and split.
+2. **Datasets.** Upload CSV, Parquet, JSON or JSONL (or a zip with audio), pull a Hugging Face dataset, or generate one. Tabular models can also be fed raw request logs (AWS WAF, ALB), which become one row per client IP and minute. Generators: a tabular simulator and a web-traffic simulator (no LLM needed), and LLM writers for text classification, tool calls and text-to-JSON using Ollama, Claude, Gemini, OpenAI or OpenRouter. Every dataset is validated, de-duplicated and split: at random, by time, or by group so one client never sits in both training and test.
 3. **Train.** One subprocess per job, live log and loss curve, cancel kills the whole process tree.
 4. **Export.** Only targets that fit the model and this computer are offered, with the reason when one is not.
-5. **Recipes.** One-click pipelines for common small jobs: rhythm watcher, ALB error mix, IAM whisperer, drift sniffer, cost hunter, WAF classifier, and voice command to tool call.
+5. **Recipes.** One-click pipelines for common small jobs: rhythm watcher, ALB error mix, IAM whisperer, drift sniffer, cost hunter, WAF bot blocker, and voice command to tool call.
 
 ## Command line
 
@@ -142,11 +142,19 @@ automatoner download minilm-l6             # models download only when you ask
 
 automatoner datasets generate --category tabular_anomaly --name "checkout" --spec spec.json
 automatoner datasets add data.csv --category tabular_classification --name "events" --label-column label
+automatoner datasets add data.csv --category tabular_anomaly --split-by time --time-column timestamp
+automatoner datasets add waf-logs/ --category tabular_classification --from-logs waf --labels bots.csv --default-label legit
 automatoner datasets list
 automatoner datasets show ds-20261027-101500-ab12cd
 
 automatoner train --model isolation_forest --dataset ds-... --config '{"n_estimators": 200}'
 automatoner train --model isolation_forest --dataset ds-... --no-wait   # prints the job id and returns
+automatoner train --model lightgbm --dataset ds-... --config '{"max_false_positive_rate": 0.001}'
+
+automatoner predict --job job-... rows.csv --out scored.csv       # score a table
+automatoner predict --job job-... --logs waf-2026-12-14.log.gz    # replay logs: who would have been blocked, and why
+automatoner predict --job job-... --record '{"requests": 240, "share_static": 0}'
+
 automatoner jobs list
 automatoner jobs show job-... --log-lines 20
 automatoner jobs log job-... --follow
@@ -162,7 +170,27 @@ automatoner token create                   # access token for sharing the server
 automatoner audit --limit 20               # who did what
 ```
 
-`--spec` takes the same JSON the Datasets page uses (a simulator spec for tabular data, `{"labels": [...], "per_label": 100}` for text classification, `{"tools": [...], "total": 200}` for tool calling). For tabular data you can instead write `--describe "Lambda behind an ALB for a web shop ..."` and let an LLM design the simulator (needs a provider key in Settings, or Ollama). Training and generation progress prints to the terminal's error stream, so `--json` output stays clean on stdout. A job keeps running if you close the terminal; check it later with `jobs show`.
+`--spec` takes the same JSON the Datasets page uses (a simulator spec or `{"kind": "traffic", ...}` for tabular data, `{"labels": [...], "per_label": 100}` for text classification, `{"tools": [...], "total": 200}` for tool calling). For tabular data you can instead write `--describe "Lambda behind an ALB for a web shop ..."` and let an LLM design the simulator (needs a provider key in Settings, or Ollama). Training and generation progress prints to the terminal's error stream, so `--json` output stays clean on stdout. A job keeps running if you close the terminal; check it later with `jobs show`.
+
+## From request logs to WAF blocks
+
+Automatoner can train a model that tells bots from people per client IP, and export it as a Lambda that keeps an AWS WAF IP set of the clients to block. The quickest way to see all of it is the recipe, which runs on simulated traffic in a few seconds:
+
+```
+automatoner recipes run waf-bot-blocker
+```
+
+The pieces, for when you bring your own logs:
+
+1. **Logs become rows.** `--from-logs waf` (or `alb`, or `requests` for JSON lines with `ts, ip, method, path, status, ua`) reads log files, gzip included, and builds one row per client IP and 60-second window: request count, distinct paths, share of static files, share of login-like paths, share of writes, timing between requests, user agents. Windows with fewer than five requests are skipped. AWS WAF logs do not record the response status, so the 4xx and 5xx shares exist only for ALB logs. The recipe for the rows is saved with the dataset and then with the model, and the same code runs in training, in `predict` and in the exported Lambda.
+2. **Labels.** A classifier needs to know which clients were bots: a CSV with the columns `ip` and `label` (optionally `start` and `end`), plus `--default-label legit` for everyone else. Without labels, train an anomaly model (`--category tabular_anomaly`) on the rows instead.
+3. **No labels yet?** The traffic simulator writes realistic WAF or ALB log lines for shoppers, offices behind one address, a mobile app, scrapers, slow scrapers, credential stuffing and floods, then builds the dataset from those lines. Pick "Web traffic" on the Datasets page or pass `{"kind": "traffic", ...}` as the spec. It is for trying the pipeline and for a first model; train on your own traffic before blocking anyone.
+4. **Honest scores.** Datasets built from logs are split by client IP, so the test score is measured on clients the model has never seen. Use `--split-by time` to test on the newest traffic instead.
+5. **A threshold set by what a false block costs.** Set "Max false-positive rate" (for example `0.001`, one legitimate client-minute in a thousand) or "Min precision" when training. The job page then shows the trade-off table: for each budget, the share of bots caught and of legitimate traffic flagged on the test split. A budget finer than the validation split can measure (it needs at least 1 / budget legitimate rows) is reported as such.
+6. **Check before you block.** `automatoner predict --job JOB --logs FILE` replays logs through the model and lists the clients that would have been blocked, each with its reason, for example `share_static is 0 (typical 0.667); distinct_paths is 90 (typical 11)`. The job page has a box to score a single record.
+7. **Export "AWS WAF blocker (Lambda)".** A function that runs every minute: reads the newest logs from S3, scores each client, and keeps two WAF IP sets (IPv4, IPv6) equal to the flagged clients. The package includes AWS SAM and Terraform for the IP sets, a rule group, the DynamoDB table that makes blocks expire, and the IAM role. It starts in count mode, needs a client to be flagged in two windows, has an allowlist, caps how many clients it blocks, and logs every decision. Its README covers deployment.
+
+Things to know: AWS WAF writes log files to S3 every five minutes, so a block lands about nine minutes after a client starts (about four when logs go through Firehose). Use it behind rate-based rules, not instead of them. The SAM and Terraform files have not been deployed by Automatoner's tests: the function's logic is tested against simulated logs and fake AWS clients, and the Terraform passes `terraform validate`.
 
 ## Use it from AI agents (MCP)
 
@@ -191,7 +219,7 @@ For hosts configured with a JSON file (Claude Desktop, Cursor and similar):
 }
 ```
 
-**Tools.** Read: `get_limits`, `doctor`, `list_categories`, `list_models`, `list_datasets`, `get_dataset`, `list_recipes`, `list_jobs`, `get_job`, `list_exports`, `get_task`, `get_export`. Act: `download_model`, `add_dataset_from_file`, `generate_dataset`, `start_training`, `cancel_job`, `start_export`, `run_recipe`. Downloads, data generation and exports return a task id to poll with `get_task`; training returns a job id to poll with `get_job`. Errors come back as plain messages the agent can act on.
+**Tools.** Read: `get_limits`, `doctor`, `list_categories`, `list_models`, `list_datasets`, `get_dataset`, `list_recipes`, `list_jobs`, `get_job`, `list_exports`, `get_task`, `get_export`, `score_records`. Act: `download_model`, `add_dataset_from_file`, `generate_dataset`, `start_training`, `cancel_job`, `start_export`, `run_recipe`. Downloads, data generation and exports return a task id to poll with `get_task`; training returns a job id to poll with `get_job`. Errors come back as plain messages the agent can act on.
 
 **Safe by default.** An agent can spend your time, disk and money, so the server restricts it:
 
@@ -271,7 +299,7 @@ The same list is on the Settings page. The log never contains API keys, tokens, 
 
 | Trainer | Models | Exports |
 |---|---|---|
-| scikit-learn, LightGBM | Isolation Forest, One-Class SVM, Random Forest, Logistic Regression, LightGBM | Lambda zip and container, Docker, browser, joblib, ONNX |
+| scikit-learn, LightGBM | Isolation Forest, One-Class SVM, Random Forest, Logistic Regression, LightGBM | Lambda zip and container, Docker, browser, joblib, ONNX; AWS WAF blocker for models trained on request logs |
 | PyTorch | tiny autoencoder | the above plus Core ML |
 | Transformers + PEFT | MiniLM, bge-small, ModernBERT (classification); SmolLM2, Qwen3, LFM2, Gemma (LoRA to JSON or tool calls) | text Lambda, ONNX, Hugging Face folder, GGUF |
 | MLX LM (Apple Silicon) | same small LLMs | Hugging Face folder, GGUF, Apple Core AI (Qwen3 0.6B) |
@@ -297,7 +325,7 @@ uv run --extra mcp pytest                 # ~45 s: tabular, CLI and MCP
 AUTOMATONER_SLOW=1 uv run pytest tests/test_slow_real_models.py -s   # real downloads and training, ~3 min
 ```
 
-Adding a model is an entry in `automatoner/catalogue/catalogue.yaml`. Adding a trainer or exporter is a module in `training/plugins` or `export/plugins` plus a line in the registry.
+Adding a model is an entry in `automatoner/catalogue/catalogue.yaml`. Adding a trainer or exporter is a module in `training/plugins` or `export/plugins` plus a line in the registry. The modules in `automatoner/runtime` are copied as they are into exports, so they must not import anything else from Automatoner.
 
 ## License
 

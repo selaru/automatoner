@@ -53,6 +53,65 @@ function ExportPanel({ job }: { job: Job }) {
   );
 }
 
+const pct = (v: number) => `${(v * 100).toFixed(v < 0.01 ? 2 : 1)}%`;
+
+/** What each false-positive budget buys: thresholds picked on validation, measured on test. */
+function TradeOff({ points, category }: { points: any[]; category: string }) {
+  return (
+    <>
+      <h2>Trade-off</h2>
+      <p className="small muted" style={{ marginTop: 0 }}>Each row is a threshold chosen on the validation split for that budget, then measured on the test split.
+        The highlighted row is the one this model uses. Set "Max false-positive rate" when training to pick another.</p>
+      <div className="tablewrap"><table>
+        <thead><tr><th>Budget</th><th>False positives</th><th>Precision</th><th>Caught (recall)</th><th>Share flagged</th>{category === "tabular_classification" && <th>Threshold</th>}</tr></thead>
+        <tbody>{points.map((p, i) => (
+          <tr key={i} style={p.chosen ? { fontWeight: 600, background: "var(--accent-soft, rgba(47,125,91,0.12))" } : undefined}>
+            <td>{p.target}{p.chosen ? " (in use)" : ""}</td><td>{pct(p.false_positive_rate)}</td><td>{pct(p.precision)}</td><td>{pct(p.recall)}</td><td>{pct(p.flagged_share)}</td>
+            {category === "tabular_classification" && <td>{p.threshold.toFixed(4)}</td>}</tr>))}</tbody></table></div>
+    </>
+  );
+}
+
+/** Score one record against the trained model, with the reasons behind a flag. */
+function TryRecord({ id }: { id: string }) {
+  const [text, setText] = useState("");
+  const [out, setOut] = useState<any>(null);
+  const [err, setErr] = useState("");
+  const [ok, setOk] = useState(true);
+  useEffect(() => { get(`/api/jobs/${id}/predict`).then((r) => setText(JSON.stringify(r.record, null, 2))).catch(() => setOk(false)); }, [id]);
+  if (!ok) return null;
+  const run = async () => {
+    setErr(""); setOut(null);
+    try { const r = await post(`/api/jobs/${id}/predict`, { records: [JSON.parse(text)] }); setOut(r.results[0]); }
+    catch (e: any) { setErr(e.message); }
+  };
+  const flagged = out?.flagged;
+  return (
+    <>
+      <h2>Try a record</h2>
+      <div className="card stack">
+        <div className="small muted">Typical values are filled in. Change some and score it. To score a whole file or replay logs, use <code>automatoner predict --job {id} FILE</code>.</div>
+        <textarea rows={Math.min(16, text.split("\n").length + 1)} value={text} onChange={(e) => setText(e.target.value)} />
+        <div><button className="primary" onClick={run}>Score</button></div>
+        {err && <Notice kind="bad">{err}</Notice>}
+        {out && (
+          <div className="stack">
+            <div className="row">
+              {out.label !== undefined && <Badge kind={flagged ? "bad" : "ok"}>{out.label}</Badge>}
+              {out.is_anomaly !== undefined && <Badge kind={out.is_anomaly ? "bad" : "ok"}>{out.is_anomaly ? "anomaly" : "normal"}</Badge>}
+              {out.score !== undefined && <span className="small">score {fmtNum(out.score)}</span>}
+              {out.probability !== undefined && <span className="small">probability {fmtNum(out.probability)}</span>}
+            </div>
+            {out.reasons?.length > 0 && <div className="tablewrap"><table>
+              <thead><tr><th>Why</th><th>This record</th><th>Typical</th><th>Score falls by</th></tr></thead>
+              <tbody>{out.reasons.map((r: any) => <tr key={r.feature}><td>{r.feature}</td><td>{fmtNum(r.value)}</td><td>{fmtNum(r.typical)}</td><td>{fmtNum(r.effect)}</td></tr>)}</tbody></table></div>}
+            {!out.reasons?.length && out.reason && <div className="small">{out.reason}</div>}
+          </div>)}
+      </div>
+    </>
+  );
+}
+
 function Report({ id }: { id: string }) {
   const [md, setMd] = useState<string | null>(null);
   useEffect(() => { get(`/api/jobs/${id}/report`).then((r) => setMd(r.markdown)); }, [id]);
@@ -95,8 +154,11 @@ export default function JobPage() {
       {hasCurve(job.series) && <><h2 style={{ marginTop: 0 }}>Progress</h2><div className="card"><Chart series={job.series!} /></div></>}
       {metrics && Object.keys(metrics).length > 0 && <><h2>Results</h2><MetricsTable metrics={metrics} />
         {job.manifest?.size_bytes && <p className="small muted">Model files: {fmtBytes(job.manifest.size_bytes)}{job.manifest.onnx_bytes ? `, ONNX ${fmtBytes(job.manifest.onnx_bytes)}` : ""}</p>}
-        {job.manifest?.threshold_source && <p className="small muted">Alert threshold chosen by: {job.manifest.threshold_source}.</p>}</>}
+        {job.manifest?.threshold_source && <p className="small muted">Alert threshold chosen by: {job.manifest.threshold_source}.</p>}
+        {job.manifest?.inference?.positive_class && <p className="small muted">A flag means: <code>{job.manifest.inference.positive_class}</code>.</p>}</>}
+      {job.manifest?.operating_points?.length > 0 && <TradeOff points={job.manifest.operating_points} category={job.category} />}
       {job.manifest?.artifacts?.report && <Report id={id} />}
+      {job.status === "done" && job.category.startsWith("tabular") && <TryRecord id={id} />}
       {job.status === "done" && <><h2>Export</h2><ExportPanel job={job} /></>}
       <h2>Log</h2>
       <LogBox text={log} />

@@ -10,6 +10,10 @@ const TABULAR_SPEC = {
     { name: "error_rate", kind: "normal", mean: 0.01, std: 0.005, min: 0, max: 1, anomaly: { shift_std: 8 } },
   ],
 };
+const TRAFFIC_SPEC = {
+  kind: "traffic", format: "waf", duration_minutes: 120, seed: 7, window_seconds: 60, min_requests: 5, label_names: ["legit", "bot"],
+  actors: { shopper: 1500, busy_shopper: 40, app_user: 200, scraper: 15, stealth_scraper: 10, credential_stuffer: 8, flood: 4 },
+};
 const LABELS = [{ name: "widened", description: "The change grants more access." }, { name: "narrowed", description: "The change removes access." }, { name: "unchanged", description: "No effect on access." }];
 const TOOLS = [{ name: "set_light", description: "Turn a light on or off.", parameters: { type: "object", properties: { room: { type: "string" }, on: { type: "boolean" } }, required: ["room"] } }];
 const RUBRIC = "Return one JSON object with keys summary, title, category, todos.\n- summary: one sentence in the input's language\n- title: at most 7 words\n- category: one of Work, Personal, Creative, Health, Finance, Other\n- todos: exactly 5 concrete first steps, each starting with a verb";
@@ -34,15 +38,16 @@ function SyntheticForm({ category, name, onStarted }: { category: string; name: 
   const [json, setJson] = useState("");
   const [describe, setDescribe] = useState("");
   const [useAI, setUseAI] = useState(false);
+  const [traffic, setTraffic] = useState(false);
   const [extra, setExtra] = useState<Record<string, any>>({ per_label: 100, total: 200, language: "English", style: "short, realistic, varied wording", rubric: RUBRIC, system_prompt: "Turn the note into the JSON card.", seeds: "", input_description: "a short spoken note", cells: '{"lang": {"en": {"desc": "English", "share": 1}}}', output_keys: "summary,title,category,todos" });
   const [err, setErr] = useState("");
   const tabular = category.startsWith("tabular");
   useEffect(() => {
-    if (tabular) setJson(JSON.stringify(TABULAR_SPEC, null, 2));
+    if (tabular) setJson(JSON.stringify(traffic ? TRAFFIC_SPEC : TABULAR_SPEC, null, 2));
     else if (category === "text_classification") setJson(JSON.stringify(LABELS, null, 2));
     else if (category === "tool_calling" || category === "extraction") setJson(JSON.stringify(TOOLS, null, 2));
     else setJson("");
-  }, [category]);
+  }, [category, traffic]);
   const noGen = ["speech", "embeddings", "vision"].includes(category);
   if (noGen) return <Notice>Synthetic data for {category.replace("_", " ")} is not available yet. Upload your own files instead.</Notice>;
   const set = (k: string, v: any) => setExtra({ ...extra, [k]: v });
@@ -63,12 +68,17 @@ function SyntheticForm({ category, name, onStarted }: { category: string; name: 
   };
   return (
     <div className="stack">
-      {tabular && <label className="check"><input type="checkbox" checked={useAI} onChange={(e) => setUseAI(e.target.checked)} />Let an AI design the simulator from a description</label>}
+      {tabular && <label className="field"><span className="lbl">Generate from</span>
+        <select value={traffic ? "traffic" : useAI ? "ai" : "table"} onChange={(e) => { setTraffic(e.target.value === "traffic"); setUseAI(e.target.value === "ai"); }}>
+          <option value="table">A table simulator spec</option><option value="traffic">Simulated web traffic (shoppers and bots)</option>
+          <option value="ai">A description, turned into a simulator by an AI</option></select></label>}
+      {tabular && traffic && <div className="small muted">Simulates request logs (AWS WAF or ALB format), then builds one row per client IP and minute exactly as a deployed model would.
+        Actors: shopper, busy_shopper and app_user are legitimate; scraper, stealth_scraper, credential_stuffer and flood are bots. No LLM needed.</div>}
       {tabular && useAI ? (
         <label className="field"><span className="lbl">Describe the system and what normal and strange look like</span>
           <textarea style={{ fontFamily: "inherit" }} value={describe} onChange={(e) => setDescribe(e.target.value)} placeholder="Lambda function behind an ALB for a web shop: traffic peaks at lunchtime, 5xx errors are rare, p95 latency around 100 ms..." /></label>
       ) : category === "text_to_json" ? null : (
-        <label className="field"><span className="lbl">{tabular ? "Simulator spec (JSON)" : category === "text_classification" ? "Labels (JSON)" : "Tools (JSON schema)"}</span>
+        <label className="field"><span className="lbl">{tabular ? (traffic ? "Traffic spec (JSON)" : "Simulator spec (JSON)") : category === "text_classification" ? "Labels (JSON)" : "Tools (JSON schema)"}</span>
           <textarea rows={12} value={json} onChange={(e) => setJson(e.target.value)} /></label>
       )}
       {category === "text_classification" && <div className="grid cols-3">
@@ -104,6 +114,8 @@ function NewDataset({ cats, onDone }: { cats: Category[]; onDone: () => void }) 
   const [name, setName] = useState("");
   const [files, setFiles] = useState<FileList | null>(null);
   const [label, setLabel] = useState("");
+  const [split, setSplit] = useState({ by: "random", time: "", group: "" });
+  const [logs, setLogs] = useState({ source: "", window: 60, labels: "", fallback: "" });
   const [hf, setHf] = useState({ repo: "", split: "train", subset: "", max_rows: 50000, cols: "" });
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
@@ -112,7 +124,20 @@ function NewDataset({ cats, onDone }: { cats: Category[]; onDone: () => void }) 
   useEffect(() => { if (task && task.status !== "running") onDone(); }, [task?.status]);
   const cat = cats.find((c) => c.id === category);
   const tabular = category.startsWith("tabular");
-  const options = () => ({ ...(label ? { label_column: label } : {}), ...(hf.cols ? { columns: JSON.parse(hf.cols) } : {}) });
+  const fromLogs = tabular && mode === "upload" && !!logs.source;
+  const options = () => ({
+    ...(label && !fromLogs ? { label_column: label } : {}), ...(hf.cols ? { columns: JSON.parse(hf.cols) } : {}),
+    ...(tabular && split.by !== "random" ? { split_by: split.by, ...(split.time ? { time_column: split.time } : {}), ...(split.group ? { group_column: split.group } : {}) } : {}),
+    ...(fromLogs ? { featurizer: { source: logs.source, window_seconds: Number(logs.window) || 60 }, ...(logs.labels ? { labels_file: logs.labels } : {}), ...(logs.fallback ? { default_label: logs.fallback } : {}) } : {}),
+  });
+  const splitFields = tabular && !fromLogs && (
+    <div className="grid cols-3">
+      <label className="field"><span className="lbl">Split train / validation / test</span>
+        <select value={split.by} onChange={(e) => setSplit({ ...split, by: e.target.value })}>
+          <option value="random">At random</option><option value="time">By time (newest rows test)</option><option value="group">By group (a client stays in one split)</option></select></label>
+      {split.by === "time" && <label className="field"><span className="lbl">Time column</span><input value={split.time} onChange={(e) => setSplit({ ...split, time: e.target.value })} placeholder="timestamp" /></label>}
+      {split.by === "group" && <label className="field"><span className="lbl">Group column</span><input value={split.group} onChange={(e) => setSplit({ ...split, group: e.target.value })} placeholder="client_ip" /></label>}
+    </div>);
   const doUpload = async () => {
     setErr(""); setBusy(true);
     try {
@@ -141,8 +166,21 @@ function NewDataset({ cats, onDone }: { cats: Category[]; onDone: () => void }) 
       {mode === "upload" && (
         <div className="stack">
           <input type="file" multiple onChange={(e) => setFiles(e.target.files)} />
-          <div className="small muted">CSV, TSV, Parquet, JSON or JSONL. For speech, upload a zip with the audio files and a JSONL of audio, text and language.</div>
-          {tabular && <label className="field"><span className="lbl">Label column (blank = detect label, is_anomaly, target...)</span><input value={label} onChange={(e) => setLabel(e.target.value)} /></label>}
+          <div className="small muted">CSV, TSV, Parquet, JSON or JSONL. For speech, upload a zip with the audio files and a JSONL of audio, text and language. For tabular models you can also upload raw request logs.</div>
+          {tabular && <label className="field"><span className="lbl">The files are</span>
+            <select value={logs.source} onChange={(e) => setLogs({ ...logs, source: e.target.value })}>
+              <option value="">A table: one row per example</option><option value="waf">AWS WAF logs (JSON lines, gzip is fine)</option>
+              <option value="alb">Application Load Balancer access logs</option><option value="requests">Request logs as JSON lines (ts, ip, method, path, status, ua)</option></select></label>}
+          {fromLogs && <div className="stack">
+            <div className="small muted">Logs become one row per client IP and time window (request count, distinct paths, share of static files, timing and so on). A model trained on them
+              carries that recipe, so it can score raw logs and be exported as a WAF blocker. Rows are split by client IP.</div>
+            <div className="grid cols-3">
+              <label className="field"><span className="lbl">Window (seconds)</span><input type="number" value={logs.window} onChange={(e) => setLogs({ ...logs, window: Number(e.target.value) })} /></label>
+              <label className="field"><span className="lbl">Labels file (CSV with ip, label), uploaded with the logs</span><input value={logs.labels} onChange={(e) => setLogs({ ...logs, labels: e.target.value })} placeholder="labels.csv" /></label>
+              <label className="field"><span className="lbl">Label for every other IP</span><input value={logs.fallback} onChange={(e) => setLogs({ ...logs, fallback: e.target.value })} placeholder="legit" /></label>
+            </div></div>}
+          {tabular && !fromLogs && <label className="field"><span className="lbl">Label column (blank = detect label, is_anomaly, target...)</span><input value={label} onChange={(e) => setLabel(e.target.value)} /></label>}
+          {splitFields}
           <div><button className="primary" disabled={!files?.length || busy} onClick={doUpload}>{busy ? "Importing..." : "Import"}</button></div>
         </div>)}
       {mode === "hf" && (
@@ -155,6 +193,7 @@ function NewDataset({ cats, onDone }: { cats: Category[]; onDone: () => void }) 
           </div>
           <label className="field"><span className="lbl">Rename columns (JSON, target: source), e.g. {`{"text": "sentence", "label": "sentiment"}`}</span><input value={hf.cols} onChange={(e) => setHf({ ...hf, cols: e.target.value })} /></label>
           {tabular && <label className="field"><span className="lbl">Label column</span><input value={label} onChange={(e) => setLabel(e.target.value)} /></label>}
+          {splitFields}
           <div><button className="primary" disabled={!hf.repo || busy} onClick={doHF}>{busy ? "Downloading..." : "Import"}</button></div>
         </div>)}
       {err && <Notice kind="bad">{err}</Notice>}
@@ -183,6 +222,8 @@ function DatasetRow({ d, reload }: { d: Dataset; reload: () => void }) {
         <div className="stack">
           {d.report?.warnings?.map((w, i) => <Notice key={i} kind="warn">{w}</Notice>)}
           {d.label_column && <div className="small">Label column: <code>{d.label_column}</code></div>}
+          {d.split && d.split.by !== "random" && <div className="small">Split by {d.split.by}: <code>{d.split.by === "time" ? d.split.time_column : d.split.group_column}</code></div>}
+          {d.featurizer && <div className="small">Built from {d.featurizer.source} logs, one row per client IP and {d.featurizer.window_seconds}-second window with at least {d.featurizer.min_requests} requests.</div>}
           {prev && prev.columns && <div className="tablewrap"><table><thead><tr>{prev.columns.map((c: string) => <th key={c}>{c}</th>)}</tr></thead>
             <tbody>{prev.rows.map((r: any[], i: number) => <tr key={i}>{r.map((v, j) => <td key={j}>{String(v)}</td>)}</tr>)}</tbody></table></div>}
           {prev && !prev.columns && <pre className="log">{prev.rows.slice(0, 6).map((r: any) => JSON.stringify(r, null, 1)).join("\n\n")}</pre>}

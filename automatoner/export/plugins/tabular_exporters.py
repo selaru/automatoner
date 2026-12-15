@@ -5,6 +5,7 @@ import json
 import re
 from typing import Any
 
+from ... import runtime
 from ...util import slug
 from .. import templates as T
 from ..base import ExportContext, Exporter, ExportError, copy, describe_files, sha256, write, zip_dir
@@ -37,6 +38,7 @@ def _copy_runtime_files(ctx: ExportContext, dest) -> None:
     copy(ctx.artifact_path("features"), dest / "features.json")
     copy(ctx.artifact_path("inference"), dest / "inference.json")
     write(dest / "handler.py", T.HANDLER)
+    write(dest / "scoring.py", runtime.source("scoring"))
     write(dest / "requirements.txt", T.LAMBDA_REQUIREMENTS)
     write(dest / "sample_event.json", json.dumps(_sample_event(ctx), indent=2))
     write(dest / "test_local.py", T.TEST_LOCAL)
@@ -60,7 +62,7 @@ class LambdaZip(Exporter):
         _copy_runtime_files(ctx, pkg)
         zip_name = f"{fn}.zip"
         code = ctx.out_dir / "code"
-        for name in ("handler.py", "model.onnx", "features.json", "inference.json"):
+        for name in ("handler.py", "scoring.py", "model.onnx", "features.json", "inference.json"):
             copy(pkg / name, code / name)
         zip_dir(code, ctx.out_dir / zip_name)
         write(pkg / "template.yaml", T.SAM_TEMPLATE.format(description=f"{ctx.job['model_name']} scorer", logical=re.sub(r"[^A-Za-z0-9]", "", fn.title()) or "Scorer",
