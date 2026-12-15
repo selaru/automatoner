@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
@@ -15,7 +14,6 @@ from .. import __version__, audit, config, tasks
 from ..catalogue import service as catalogue
 from ..datasets import providers
 from ..datasets import service as datasets
-from ..datasets.synth import llm as synth_llm
 from ..doctor import checks as doctor_checks
 from ..doctor import installers
 from ..export import service as exports
@@ -116,8 +114,20 @@ def delete_dataset(ds_id: str) -> dict[str, Any]:
 
 @router.post("/datasets/upload")
 async def upload_dataset(name: str = Form(...), category: str = Form(...), options: str = Form("{}"), files: list[UploadFile] = File(...)) -> dict[str, Any]:
+    limit, total, blobs = config.max_upload_bytes(), 0, []
+    for f in files:
+        parts = []
+        while True:
+            block = await f.read(1 << 20)
+            if not block:
+                break
+            total += len(block)
+            if total > limit:
+                raise HTTPException(413, f"upload is larger than {limit // (1024 * 1024)} MB. Import big files with `automatoner datasets add`, "
+                                         "or raise AUTOMATONER_MAX_UPLOAD_MB on the server.")
+            parts.append(block)
+        blobs.append((f.filename or "data", b"".join(parts)))
     try:
-        blobs = [(f.filename or "data", await f.read()) for f in files]
         return await asyncio.to_thread(datasets.import_upload, name, category, blobs, json.loads(options or "{}"))
     except (ValueError, KeyError) as e:
         raise _bad(e)
@@ -273,6 +283,39 @@ def job_log(job_id: str, offset: int = 0) -> dict[str, Any]:
     return {"text": text, "offset": new}
 
 
+@router.get("/compare")
+def compare_jobs(jobs: str) -> dict[str, Any]:
+    """Side-by-side metrics for a comma-separated list of job ids."""
+    from .. import compare
+    try:
+        return compare.compare([j for j in jobs.split(",") if j.strip()])
+    except ValueError as e:
+        raise _bad(e)
+
+
+class SweepIn(BaseModel):
+    dataset_id: str
+    models: list[str] | None = None
+    grid: dict[str, list[Any]] = {}
+    config: dict[str, Any] = {}
+
+
+@router.get("/sweeps/models")
+def sweep_models(category: str) -> list[dict[str, Any]]:
+    """Models a sweep can train for a category right now."""
+    from .. import compare
+    return compare.trainable_models(category)
+
+
+@router.post("/sweeps")
+def start_sweep(body: SweepIn) -> dict[str, Any]:
+    from .. import compare
+    try:
+        return compare.start_sweep(body.dataset_id, body.models, body.grid, body.config).public()
+    except ValueError as e:
+        raise _bad(e)
+
+
 class PredictIn(BaseModel):
     records: list[dict[str, Any]]
 
@@ -390,7 +433,7 @@ def put_settings(update: dict[str, Any]) -> dict[str, Any]:
     try:
         config.save_settings({k: v for k, v in update.items() if v is not None})
     except ValueError as e:
-        raise _bad(e, 409)
+        raise _bad(e, 409 if "fixed by" in str(e) else 400)  # a pinned policy is a conflict; anything else is a bad value
     return config.public_settings()
 
 

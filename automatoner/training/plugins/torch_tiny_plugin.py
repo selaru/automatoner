@@ -37,6 +37,7 @@ class TorchTinyPlugin:
                 field_("contamination", "Expected anomaly share", "float", 0.02, min=0.001, max=0.4, help="Places the alert threshold when there are no labels."),
                 field_("train_on_normal_only", "Train on normal rows only", "bool", True),
                 *tc.decision_fields(anomaly=True),
+                *tc.feature_fields(),
                 field_("device", "Device", "select", "auto", options=["auto", "cpu", "cuda", "mps"], advanced=True),
                 field_("seed", "Random seed", "int", 42, advanced=True)]
 
@@ -119,13 +120,17 @@ class TorchTinyPlugin:
             thr = float(np.quantile(raw_tr, 1 - float(cfg.get("contamination", 0.02))))
             source = "contamination quantile on training scores"
         meta: dict[str, Any] = {"threshold_source": source}
-        points = tc.anomaly_points(raw, thr, source)
+        lo, hi = tc.calibrate(raw_tr, thr)
+        strict, strict_raw, strict_note = tc.anomaly_block_threshold(cfg, raw, thr, lo, hi)
+        points = tc.anomaly_points(raw, thr, source, strict_raw)
         if points:
             meta["operating_points"] = points
-        lo, hi = tc.calibrate(raw_tr, thr)
         metrics = {name: tc.anomaly_metrics(scores, y, thr) for name, (scores, y) in raw.items()}
         inference = {"mode": "anomaly", "onnx_output": "scores", "raw_sign": 1.0, "lo": lo, "hi": hi,
                      "threshold": 0.5, "threshold_raw": thr}
+        if strict is not None:
+            inference["block_threshold"] = strict
+            meta["block_threshold_source"] = strict_note
 
         out = ctx.out_dir
         example = torch.zeros(2, d)

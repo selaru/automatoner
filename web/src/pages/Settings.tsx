@@ -48,6 +48,14 @@ export default function Settings() {
         <div className="small muted">Model downloads from Hugging Face still work: they fetch files and send no data.</div>
       </div>
 
+      <h2>Training</h2>
+      <div className="card stack">
+        <label className="field" style={{ maxWidth: 280 }}><span className="lbl">Training jobs at once (0 = no limit)</span>
+          <input type="number" min={0} max={64} defaultValue={s.max_running_jobs ?? 2} disabled={s.max_running_jobs_locked}
+            onBlur={(e) => { const n = Number(e.target.value); if (Number.isInteger(n) && n >= 0 && n !== s.max_running_jobs) save({ max_running_jobs: n }); }} /></label>
+        <div className="small muted">{s.max_running_jobs_locked ? "Fixed on the server by AUTOMATONER_MAX_RUNNING_JOBS." : "Starting one more than this is refused until a job finishes. Recipes and comparisons wait their turn."}</div>
+      </div>
+
       <h2>Models that write synthetic data</h2>
       <div className="grid cols-2">
         <div className="card stack">

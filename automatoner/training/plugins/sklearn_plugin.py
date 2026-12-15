@@ -20,7 +20,7 @@ class SklearnPlugin:
 
     def schema(self, category: str, entry: dict[str, Any]) -> list[dict[str, Any]]:
         algo = (entry.get("defaults") or {}).get("algorithm")
-        f = [field_("seed", "Random seed", "int", 42, advanced=True)]
+        f = tc.feature_fields() + [field_("seed", "Random seed", "int", 42, advanced=True)]
         if algo == "isolation_forest":
             f = [field_("n_estimators", "Trees", "int", 100, min=10, max=1000, help="More trees give steadier scores and a larger model."),
                  field_("contamination", "Expected anomaly share", "float", 0.02, min=0.001, max=0.4,
@@ -85,13 +85,17 @@ class SklearnPlugin:
                 thr = float(np.quantile(raw_tr, 1 - float(cfg.get("contamination", 0.02))))
                 source = "contamination quantile on training scores"
             meta["threshold_source"] = source
-            points = tc.anomaly_points(raw, thr, source)
+            lo, hi = tc.calibrate(raw_tr, thr)
+            strict, strict_raw, strict_note = tc.anomaly_block_threshold(cfg, raw, thr, lo, hi)
+            points = tc.anomaly_points(raw, thr, source, strict_raw)
             if points:
                 meta["operating_points"] = points
-            lo, hi = tc.calibrate(raw_tr, thr)
             metrics = {name: tc.anomaly_metrics(scores, y, thr) for name, (scores, y) in raw.items()}
             inference = {"mode": "anomaly", "onnx_output": "scores", "raw_sign": -1.0, "lo": lo, "hi": hi,
                          "threshold": 0.5, "threshold_raw": thr}
+            if strict is not None:
+                inference["block_threshold"] = strict
+                meta["block_threshold_source"] = strict_note
             onx = to_onnx(model, Xtr[:1], target_opset={"": 17, "ai.onnx.ml": 3})
             sample = spec.transform(test if test is not None else train)[:200]
             parity = tc.onnx_parity(onx.SerializeToString(), sample, model.decision_function(sample), "scores")

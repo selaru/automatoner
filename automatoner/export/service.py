@@ -76,6 +76,17 @@ def start(job_id: str, exporter_id: str, options: dict[str, Any] | None) -> tupl
     return tasks.start("export", f"Export {exporter.name}", run, id=f"x-{export_id}"), export_id
 
 
+def mark_interrupted() -> int:
+    """On startup, settle exports left in 'running' by a process that is gone. Returns how many."""
+    n = 0
+    for e in db.list_("exports"):
+        if e.get("status") == "running" and tasks.get(f"x-{e['id']}") is None:
+            db.update("exports", e["id"], only_if=lambda doc: doc.get("status") == "running", status="error",
+                      error="the export was interrupted (the server stopped). Run it again.")
+            n += 1
+    return n
+
+
 def download_path(export_id: str):
     doc = db.get("exports", export_id)
     if not doc or doc.get("status") != "done":

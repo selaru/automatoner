@@ -226,6 +226,35 @@ def test_a_threshold_on_many_classes_needs_to_know_which_one_to_flag():
     assert runner.manifest(j["id"])["inference"]["positive_class"] == "c"
 
 
+def test_a_second_stricter_threshold_separates_sure_from_merely_flagged():
+    """Overlapping classes, so the two bars cannot land in the same place."""
+    rng = np.random.default_rng(5)
+    n = 4000
+    bot = rng.random(n) < 0.2
+    df = pd.DataFrame({"signal": np.where(bot, rng.normal(2.0, 1.0, n), rng.normal(0.0, 1.0, n)).round(4), "label": np.where(bot, "bot", "legit")})
+    d = ds.import_upload("noisy", "tabular_classification", [("d.csv", df.to_csv(index=False).encode())], {"valid": 0.25, "test": 0.25})
+    j = wait_job(runner.create("logistic_regression", d["id"], None, None, {"max_false_positive_rate": 0.05, "block_max_false_positive_rate": 0.005})["id"])
+    assert j["status"] == "done", j["error"]
+    m = runner.manifest(j["id"])
+    infer, test = m["inference"], m["metrics"]["test"]
+    assert infer["block_threshold"] > infer["threshold"] and "0.5% false positives" in m["block_threshold_source"]
+    assert test["block_recall"] < test["flag_recall"] and test["block_false_positive_rate"] <= test["false_positive_rate"] and test["block_precision"] >= test["flag_precision"]
+    points = m["operating_points"]
+    assert sum(p["block"] for p in points) == 1 and sum(p["chosen"] for p in points) == 1 and next(p for p in points if p["block"])["threshold"] == infer["block_threshold"]
+    quiet, flagged, sure = predict.score_records(j["id"], [{"signal": 0.0}, {"signal": 2.2}, {"signal": 6.0}])
+    assert (quiet["flagged"], quiet["confident"]) == (False, False)
+    assert (flagged["flagged"], flagged["confident"]) == (True, False), "past the looser bar only: a challenge, not a block"
+    assert (sure["flagged"], sure["confident"]) == (True, True)
+    # an anomaly model gets the same second bar, on its 0..1 score
+    a = df.assign(label=bot.astype(int))
+    da = ds.import_upload("noisy anomalies", "tabular_anomaly", [("d.csv", a.to_csv(index=False).encode())], {"valid": 0.25, "test": 0.25})
+    ja = wait_job(runner.create("isolation_forest", da["id"], None, None, {"max_false_positive_rate": 0.1, "block_max_false_positive_rate": 0.01})["id"])
+    ia = runner.manifest(ja["id"])["inference"]
+    assert ja["status"] == "done" and 0.5 < ia["block_threshold"] <= 1.0
+    low, high = predict.score_records(ja["id"], [{"signal": 2.6}, {"signal": 9.0}])
+    assert high["flagged"] and high["confident"] and not (low["confident"] and not low["flagged"])
+
+
 # --- scoring -----------------------------------------------------------------------------------------
 
 BOT = {"requests": 240, "distinct_paths": 1, "path_diversity": 0.004, "share_write": 0.9, "share_query": 0, "share_static": 0, "share_sensitive": 1,
@@ -277,7 +306,8 @@ def test_replaying_logs_names_the_bots_and_spares_the_shoppers(bot_job, traffic_
     out = tmp_path / "scored.csv"
     code = cli.main(["predict", "--job", bot_job, "--logs", str(d / "sample_logs.jsonl.gz"), "--out", str(out)])
     text = capsys.readouterr().out
-    assert code == 0 and "would be blocked" in text and blocked[0] in text and len(pd.read_csv(out)) == len(table)
+    assert code == 0 and "would be acted on" in text and blocked[0] in text and len(pd.read_csv(out)) == len(table)
+    assert all(c["level"] == "block" for c in summary["top"] if c["would_block"]) and "LEVEL" in text
     code = cli.main(["predict", "--job", bot_job, "--record", json.dumps(BOT)])
     assert code == 0 and json.loads(capsys.readouterr().out)["flagged"] is True
     # a table of the model's columns works too
@@ -302,7 +332,7 @@ def test_scoring_over_http(bot_job, anomaly_dataset):
     assert res["is_anomaly"] is True and res["flagged"] is True and res["reason"]
 
 
-# --- the WAF blocker ---------------------------------------------------------------------------------
+# --- the WAF automaton -------------------------------------------------------------------------------
 
 class FakeS3:
     def __init__(self):
@@ -330,14 +360,23 @@ class FakeDynamo:
     def put_item(self, TableName, Item):
         self.items[Item["ip"]["S"]] = {**self.items.get(Item["ip"]["S"], {}), **Item}
 
+    def delete_item(self, TableName, Key):
+        self.items.pop(Key["ip"]["S"], None)
+
+    def clients(self):
+        return {k: v for k, v in self.items.items() if not k.startswith("#")}
+
 
 class OptimisticLock(Exception):
     pass
 
 
+LEVELS = ("count", "challenge", "block")
+
+
 class FakeWaf:
     def __init__(self, conflicts=0):
-        self.sets = {"id4": set(), "id6": set()}
+        self.sets = {f"{level}-v{v}": set() for level in LEVELS for v in (4, 6)}
         self.updates, self.conflicts = 0, conflicts
 
     def get_ip_set(self, Name, Scope, Id):
@@ -350,9 +389,38 @@ class FakeWaf:
         self.sets[Id] = set(Addresses)
         self.updates += 1
 
+    def at(self, level):
+        return self.sets[f"{level}-v4"] | self.sets[f"{level}-v6"]
+
+
+class FakeSsm:
+    def __init__(self):
+        self.values, self.down = {}, False
+
+    def get_parameters(self, Names):
+        if self.down:
+            raise ConnectionError("Parameter Store is unreachable")
+        return {"Parameters": [{"Name": n, "Value": self.values[n]} for n in Names if n in self.values]}
+
+
+class FakeEvents:
+    def __init__(self):
+        self.sent, self.down = [], False
+
+    def put_events(self, Entries):
+        if self.down:
+            raise ConnectionError("no bus")
+        assert len(Entries) <= 10
+        self.sent += [(e["DetailType"], json.loads(e["Detail"]), e["Source"], e["EventBusName"]) for e in Entries]
+        return {"FailedEntryCount": 0}
+
+    def of(self, kind):
+        return [d for k, d, _, _ in self.sent if k == kind]
+
 
 ENV = {"LOG_BUCKET": "aws-waf-logs-test", "LOG_PREFIX": "AWSLogs/1/WAFLogs/eu-west-1/shop/", "DELIVERY_DELAY_SECONDS": "420", "STATE_TABLE": "state",
-       "IPSET_V4_NAME": "b-v4", "IPSET_V4_ID": "id4", "IPSET_V6_NAME": "b-v6", "IPSET_V6_ID": "id6"}
+       "MODE": "block", "AUTOMATON_NAME": "scraper",
+       "IP_SETS": json.dumps({level: {f"v{v}": [f"b-{level}-v{v}", f"{level}-v{v}"] for v in (4, 6)} for level in LEVELS})}
 
 
 @pytest.fixture
@@ -367,71 +435,230 @@ def aws(bot_job, monkeypatch):
             key = f"{ENV['LOG_PREFIX']}{when:%Y/%m/%d/%H/%M}/1_waflogs_eu-west-1_shop_{when:%Y%m%dT%H%MZ}_{part}.log.gz"
             s3.put(key, list(traffic.log_lines(chunk[part::3], "waf")), start + (five + 1) * 300 + 20)
     s3.put(f"{ENV['LOG_PREFIX']}2025/12/31/23/55/old.log.gz", ["{}"], start - 3600)
-    fakes = {"s3": s3, "dynamodb": FakeDynamo(), "wafv2": FakeWaf()}
+    fakes = {"s3": s3, "dynamodb": FakeDynamo(), "wafv2": FakeWaf(), "ssm": FakeSsm(), "events": FakeEvents()}
     monkeypatch.setattr(waf_blocker, "CLIENTS", fakes)
-    return {**fakes, "actors": actors, "folder": str(runner.job_dir(bot_job) / "model"), "now": start + 15 * 60 + 420}
+    monkeypatch.setattr(waf_blocker, "UPDATE_PAUSE", 0)
+    monkeypatch.setattr(waf_blocker, "_STATE", {})
+    folder = str(runner.job_dir(bot_job) / "model")
+
+    def run(env=None, at=0, **kw):
+        return waf_blocker.run({}, env={**ENV, **(env or {})}, now=start + 15 * 60 + 420 + at, folder=kw.pop("folder", folder), **kw)
+    return {**fakes, "actors": actors, "folder": folder, "now": start + 15 * 60 + 420, "run": run}
 
 
-def test_blocker_reads_recent_logs_blocks_bots_and_lets_blocks_expire(aws):
-    run = lambda **kw: waf_blocker.run({}, env={**ENV, **kw.pop("env", {})}, folder=aws["folder"], **kw)  # noqa: E731
-    s = run(now=aws["now"])
-    assert s["mode"] == "scheduled" and s["dry_run"] is False and s["requests"] > 1000 and s["windows"] > 20
+def test_automaton_reads_recent_logs_blocks_bots_and_lets_actions_expire(aws):
+    s = aws["run"]()
+    assert s["trigger"] == "scheduled" and s["ceiling"] == "block" and s["orders"] == "settings" and s["dry_run"] is False
+    assert s["requests"] > 1000 and s["windows"] > 20
     assert not any("2025/12/31" in k for k in aws["s3"].read), "only the hour folders of the examined range are listed"
-    blocked = {b["ip"] for b in s["new_blocks"]}
+    blocked = {a["ip"] for a in s["new_actions"]}
     assert blocked and all(aws["actors"][ip] not in traffic.LEGIT for ip in blocked), {ip: aws["actors"][ip] for ip in blocked}
-    assert all(b["reason"] and b["windows"] >= 2 for b in s["new_blocks"])
-    assert aws["wafv2"].sets["id4"] == {f"{ip}/32" for ip in blocked if ":" not in ip} and s["blocked_now"] == len(blocked)
+    assert all(a["reason"] and a["windows"] >= 2 and a["level"] == "block" for a in s["new_actions"]), "one threshold: every flag is sure"
+    waf = aws["wafv2"]
+    assert waf.sets["block-v4"] == {f"{ip}/32" for ip in blocked if ":" not in ip} and not waf.at("count") and not waf.at("challenge")
+    assert s["acting_on"] == {"count": 0, "challenge": 0, "block": len(blocked)}
     item = aws["dynamodb"].items[next(iter(blocked))]
-    assert int(item["expires_at"]["N"]) == int(aws["now"]) + 3600 and item["reason"]["S"] and "blocked_at" in item
+    assert int(item["expires_at"]["N"]) == int(aws["now"]) + 3600 and item["level"]["S"] == "block" and item["reason"]["S"] and "blocked_at" in item
 
-    # the next minute: the same clients are still misbehaving, so nothing new, and their blocks are pushed out
-    updates = aws["wafv2"].updates
-    again = run(now=aws["now"] + 60)
-    assert again["new_blocks"] == [] and again["extended"] >= 1 and aws["wafv2"].updates == updates
+    # the next minute: the same clients are still misbehaving, so nothing new, and their actions are pushed out
+    updates = waf.updates
+    again = aws["run"](at=60)
+    assert again["new_actions"] == [] and again["extended"] >= 1 and waf.updates == updates
 
-    # two hours later the traffic is gone: every block has run out and the IP set is emptied
-    later = run(now=aws["now"] + 7200)
-    assert later["requests"] == 0 and later["blocked_now"] == 0 and aws["wafv2"].sets["id4"] == set()
+    # two hours later the traffic is gone: every action has run out, is forgotten, and the IP sets are emptied
+    later = aws["run"](at=7200)
+    assert later["requests"] == 0 and later["expired"] == len(blocked) and later["acting_on"]["block"] == 0
+    assert not waf.at("block") and aws["dynamodb"].clients() == {}
 
 
-def test_blocker_safeties_allowlist_limits_dry_run_and_lock_retries(aws):
-    run = lambda env, **kw: waf_blocker.run({}, env={**ENV, **env}, now=aws["now"], folder=aws["folder"], **kw)  # noqa: E731
-    dry = run({"DRY_RUN": "true"})
-    wanted = [b["ip"] for b in dry["new_blocks"]]
+def test_the_ceiling_moves_clients_between_levels_without_touching_rules(aws):
+    """Count is the default. Raising, lowering and pausing only ever change which IP set a client sits in."""
+    counted = aws["run"]({"MODE": "count"})
+    clients = {waf_blocker._cidr(a["ip"]) for a in counted["new_actions"]}
+    waf = aws["wafv2"]
+    assert clients and waf.at("count") == clients and not waf.at("block")
+    assert all(a["level"] == "count" and a["wanted"] == "block" for a in counted["new_actions"])
+    assert aws["run"]({"MODE": ""})["ceiling"] == "count" and aws["run"]({"MODE": "nonsense"})["ceiling"] == "count"
+
+    raised = aws["run"]({"MODE": "block"}, at=60)
+    assert raised["new_actions"] == [] and waf.at("block") == clients and not waf.at("count")
+    # challenge is off for this automaton, so a ceiling of challenge means counting: an API client cannot pass a CAPTCHA
+    assert aws["run"]({"MODE": "challenge"}, at=60)["acting_on"] == {"count": len(clients), "challenge": 0, "block": 0}
+    assert aws["run"]({"MODE": "challenge", "CHALLENGE": "true"}, at=60)["acting_on"]["challenge"] == len(clients)
+
+    paused = aws["run"]({"MODE": "paused"}, at=120)
+    assert paused["trigger"] == "paused" and paused["requests"] == 0 and not (waf.at("count") | waf.at("challenge") | waf.at("block"))
+    assert len(aws["dynamodb"].clients()) == len(clients), "pausing forgets nobody"
+    back = aws["run"]({"MODE": "block"}, at=180)   # three minutes on, a newly arrived bot may join them
+    assert clients <= waf.at("block") and back["extended"] == len(clients) and not waf.at("count")
+
+
+def test_a_model_with_two_thresholds_challenges_what_it_is_not_sure_about(aws, tmp_path):
+    import shutil
+    folder = tmp_path / "model"
+    shutil.copytree(aws["folder"], folder)
+    infer = json.loads((folder / "inference.json").read_text())
+    (folder / "inference.json").write_text(json.dumps({**infer, "block_threshold": 1.1}))   # nothing is ever sure enough
+    waf = aws["wafv2"]
+    s = aws["run"]({"CHALLENGE": "true"}, folder=str(folder))
+    assert s["new_actions"] and all(a["wanted"] == "challenge" and a["level"] == "challenge" for a in s["new_actions"])
+    assert len(waf.at("challenge")) == len(s["new_actions"]) and not waf.at("block")
+    # without challenge, the unsure ones are only counted, even at a ceiling of block
+    assert aws["run"]({"CHALLENGE": "false"}, at=60, folder=str(folder))["acting_on"] == {"count": len(s["new_actions"]), "challenge": 0, "block": 0}
+    # the model becomes sure: the action is raised, never lowered
+    (folder / "inference.json").write_text(json.dumps(infer))
+    waf_blocker._STATE.clear()
+    up = aws["run"]({"CHALLENGE": "true"}, at=60, folder=str(folder))
+    assert up["raised"] == len(s["new_actions"]) and len(waf.at("block")) == len(s["new_actions"]) and not waf.at("challenge")
+    assert {e["from"] for e in aws["events"].of("ActionRaised")} == set()   # no bus configured: nothing was sent
+
+
+def test_levels_and_ceilings():
+    eff = waf_blocker.effective
+    assert [eff("block", c, True) for c in waf_blocker.MODES] == [None, "count", "challenge", "block"]
+    assert [eff("challenge", c, True) for c in waf_blocker.MODES] == [None, "count", "challenge", "challenge"]
+    assert [eff("block", c, False) for c in waf_blocker.MODES] == [None, "count", "count", "block"]
+    assert [eff("challenge", c, False) for c in waf_blocker.MODES] == [None, "count", "count", "count"]
+    cfg = waf_blocker.settings({})
+    rows = [{"ip": "8.8.8.8"}] * 3 + [{"ip": "9.9.9.9"}] * 3
+    results = [{"flagged": True, "confident": True, "score": 0.99, "reason": "r"}] * 3 + [{"flagged": True, "confident": False, "score": 0.7, "reason": "r"}] * 2 + [{"flagged": True, "confident": True, "score": 0.99}]
+    wanted, _ = waf_blocker.decide(rows, results, cfg)
+    assert [(c["ip"], c["level"]) for c in wanted] == [("8.8.8.8", "block"), ("9.9.9.9", "challenge")], "sure in one window only is not sure"
+
+
+def test_in_a_swarm_the_orders_come_from_parameter_store_and_fail_safe(aws):
+    ssm, waf, env = aws["ssm"], aws["wafv2"], {"SWARM": "prod-alb-shop", "MODE": "block"}
+    base = "/automaton/prod-alb-shop"
+
+    nobody = aws["run"](env)
+    assert nobody["ceiling"] == "count" and "does not exist" in nobody["problems"][0], "a swarm nobody created has given no permission"
+    clients = waf.at("count")
+    assert clients and not waf.at("block")
+
+    ssm.values = {f"{base}/mode": "block", f"{base}/scraper/mode": "count"}
+    assert aws["run"](env, at=60)["ceiling"] == "count", "the lower of the swarm's mode and its own"
+    ssm.values[f"{base}/scraper/mode"] = "block"
+    s = aws["run"](env, at=60)
+    assert s["ceiling"] == "block" and s["orders"] == "parameter-store" and waf.at("block") == clients
+    del ssm.values[f"{base}/scraper/mode"]
+    assert aws["run"](env, at=60)["ceiling"] == "block", "no entry of its own: the swarm's mode applies"
+    ssm.values[f"{base}/mode"] = "Bloc"
+    odd = aws["run"](env, at=60)
+    assert odd["ceiling"] == "count" and "not one of" in odd["problems"][0]
+
+    # Parameter Store goes away: the last orders hold for ten minutes, then the automaton only counts
+    ssm.values[f"{base}/mode"] = "block"
+    aws["run"](env, at=60)
+    ssm.down = True
+    held = aws["run"](env, at=120)
+    assert held["ceiling"] == "block" and held["orders"] == "cached" and clients <= waf.at("block")
+    lost = aws["run"](env, at=60 + 601)
+    assert lost["ceiling"] == "count" and lost["orders"] == "fallback" and not waf.at("block") and clients <= waf.at("count")
+    ssm.down = False
+
+    # the kill switch for the whole swarm
+    ssm.values[f"{base}/mode"] = "paused"
+    assert aws["run"](env, at=700)["ceiling"] == "paused" and not (waf.at("count") | waf.at("block"))
+
+
+def test_swarm_allowlist_and_overrides_release_and_force_clients(aws):
+    ssm, waf, env = aws["ssm"], aws["wafv2"], {"SWARM": "s", "MODE": "block"}
+    ssm.values = {"/automaton/s/mode": "block"}
+    first = aws["run"](env)
+    victim, other = first["new_actions"][0]["ip"], first["new_actions"][1]["ip"]
+    assert waf_blocker._cidr(victim) in waf.at("block")
+
+    ssm.values["/automaton/s/allowlist"] = f"{victim}, 10.0.0.0/8 not-an-address"
+    freed = aws["run"](env, at=60)
+    assert freed["released"] == 1 and waf_blocker._cidr(victim) not in waf.at("block") and victim not in aws["dynamodb"].items
+    assert "not addresses" in freed["problems"][0] and freed["spared"] == 1, "still flagged, and spared from now on"
+
+    soon, past = aws["now"] + 3600, aws["now"] - 10
+    ssm.values["/automaton/s/overrides"] = json.dumps([
+        {"client": other, "action": "allow", "until": soon, "who": "ana", "why": "customer report"},
+        {"client": "203.0.113.0/24", "action": "block", "until": "2099-01-01T00:00:00Z"},
+        {"client": "198.51.100.7", "action": "block", "until": past}])
+    s = aws["run"](env, at=120)
+    assert waf_blocker._cidr(other) not in waf.at("block") and "203.0.113.0/24" in waf.at("block") and "198.51.100.7/32" not in waf.at("block")
+    assert s["released"] == 1
+    ssm.values["/automaton/s/mode"] = "count"
+    aws["run"](env, at=180)
+    assert "203.0.113.0/24" in waf.at("count") and not waf.at("block"), "a manual block is capped by the ceiling like any other"
+    ssm.values["/automaton/s/overrides"] = "{broken"
+    assert "overrides could not be read" in aws["run"](env, at=240)["problems"][-1]
+
+
+def test_automaton_safeties_allowlist_limits_dry_run_and_lock_retries(aws):
+    dry = aws["run"]({"DRY_RUN": "true"})
+    wanted = [a["ip"] for a in dry["new_actions"]]
     assert dry["dry_run"] is True and len(wanted) >= 2 and aws["dynamodb"].items == {} and aws["wafv2"].updates == 0
 
-    spared = run({"DRY_RUN": "true", "ALLOWLIST": f"{wanted[0]}, 10.0.0.0/8"})
-    assert wanted[0] not in {b["ip"] for b in spared["new_blocks"]} and spared["spared_by_allowlist"] == 1
+    spared = aws["run"]({"DRY_RUN": "true", "ALLOWLIST": f"{wanted[0]}, 10.0.0.0/8"})
+    assert wanted[0] not in {a["ip"] for a in spared["new_actions"]} and spared["spared"] == 1
+    assert aws["run"]({"DRY_RUN": "true", "MIN_FLAGGED_WINDOWS": "99"})["candidates"] == 0
 
-    assert run({"DRY_RUN": "true", "MIN_FLAGGED_WINDOWS": "99"})["candidates"] == 0
-
-    capped = run({"MAX_NEW_BLOCKS_PER_RUN": "1"})
-    assert [b["ip"] for b in capped["new_blocks"]] == wanted[:1] and capped["held_back"] == len(wanted) - 1 and capped["blocked_now"] == 1
-    full = run({"MAX_BLOCKED": "1"})
-    assert full["new_blocks"] == [] and full["blocked_now"] == 1
+    capped = aws["run"]({"MAX_NEW_BLOCKS_PER_RUN": "1"})
+    assert [a["ip"] for a in capped["new_actions"]] == wanted[:1] and capped["held_back"] == len(wanted) - 1 and capped["acting_on"]["block"] == 1
+    full = aws["run"]({"MAX_BLOCKED": "1"})
+    assert full["new_actions"] == [] and full["acting_on"]["block"] == 1
 
     aws["wafv2"].conflicts = 2  # someone else changed the set twice between our read and our write
-    assert len(run({})["new_blocks"]) == len(wanted) - 1 and len(aws["wafv2"].sets["id4"] | aws["wafv2"].sets["id6"]) == len(wanted)
+    assert len(aws["run"]()["new_actions"]) == len(wanted) - 1 and len(aws["wafv2"].at("block")) == len(wanted)
+    with pytest.raises(RuntimeError, match="IP_SETS has no block v4 set"):
+        aws["run"]({"IP_SETS": json.dumps({"count": {"v4": ["a", "count-v4"]}})}, at=60)
 
 
-def test_blocker_never_blocks_private_or_malformed_addresses():
+def test_automaton_never_acts_on_private_or_malformed_addresses():
     cfg = waf_blocker.settings({"ALLOWLIST": "198.51.100.0/24"})
     rows = [{"ip": ip} for ip in ("10.1.2.3", "not-an-ip", "198.51.100.9", "8.8.8.8", "8.8.8.8", "2a00:1450::5", "2a00:1450::5", "9.9.9.9")]
     results = [{"flagged": True, "score": 0.9, "reason": "r"}] * 7 + [{"flagged": False, "score": 0.1}]
     wanted, spared = waf_blocker.decide(rows * 2, results * 2, cfg)
-    assert {c["ip"] for c in wanted} == {"8.8.8.8", "2a00:1450::5"} and spared == 3
+    assert {c["ip"] for c in wanted} == {"8.8.8.8", "2a00:1450::5"} and len(spared) == 3
 
 
-def test_waf_blocker_export_runs_locally_and_ships_what_the_function_needs(bot_job):
-    opts = {o["id"]: o for o in exports.options_for(bot_job)}
-    assert opts["waf_blocker"]["available"]
-    task, export_id = exports.start(bot_job, "waf_blocker", {"function_name": "Shop Blocker", "block_minutes": 30})
+@pytest.fixture(scope="module")
+def automaton_package(bot_job):
+    task, export_id = exports.start(bot_job, "waf_blocker", {"function_name": "Shop Blocker", "block_minutes": 30, "swarm": "Prod ALB shop", "challenge": True})
     wait_task(task)
     assert task.status == "done", task.error
-    pkg = config.exports_dir() / export_id / "package"
+    return config.exports_dir() / export_id / "package"
+
+
+def test_every_run_reports_a_heartbeat_and_each_decision_as_an_event(aws, automaton_package):
+    events, env = aws["events"], {"EVENT_BUS": "default", "SWARM": "prod-alb-shop"}
+    aws["ssm"].values = {"/automaton/prod-alb-shop/mode": "block"}
+    s = aws["run"](env, folder=str(automaton_package / "src"))
+    assert s["events_failed"] == 0 and {src for _, _, src, _ in events.sent} == {"automaton.swarm"} and {bus for *_, bus in events.sent} == {"default"}
+    beat = events.of("Heartbeat")[0]
+    assert beat["protocol"] == 1 and beat["swarm"] == "prod-alb-shop" and beat["automaton"] == "scraper" and beat["ceiling"] == "block"
+    assert beat["requests"] == s["requests"] and beat["new_actions"] == len(s["new_actions"]) and beat["acting_on"]["block"] == len(s["new_actions"])
+    assert beat["inputs"]["feature_shift"] >= 0 and beat["orders"] == "parameter-store"
+    identity = json.loads((automaton_package / "src" / "identity.json").read_text())
+    assert beat["model"]["sha256"] == identity["sha256"] and len(identity["sha256"]) == 64 and beat["model"]["job_id"] == identity["job_id"]
+    added = events.of("ActionAdded")
+    assert {a["client"] for a in added} == {a["ip"] for a in s["new_actions"]} and all(a["level"] == "block" and a["reason"] and a["until"] > aws["now"] for a in added)
+    assert events.of("ModeApplied") == [{**{k: beat[k] for k in ("protocol", "swarm", "automaton", "time", "model")}, "from": None, "to": "block", "orders": "parameter-store"}]
+
+    aws["ssm"].values["/automaton/prod-alb-shop/mode"] = "count"
+    aws["run"](env, at=60, folder=str(automaton_package / "src"))
+    assert events.of("ModeApplied")[-1]["from"] == "block" and events.of("ModeApplied")[-1]["to"] == "count"
+    gone = aws["run"](env, at=7200, folder=str(automaton_package / "src"))
+    assert len(events.of("ActionExpired")) == gone["expired"] == len(added)
+
+    # a bus that is down costs the events, never the action
+    events.down = True
+    aws["dynamodb"].items.clear()
+    aws["ssm"].values["/automaton/prod-alb-shop/mode"] = "block"
+    again = aws["run"](env, folder=str(automaton_package / "src"))
+    assert again["events_failed"] >= 2 and len(aws["wafv2"].at("block")) == len(again["new_actions"]) > 0
+
+
+def test_automaton_export_runs_locally_and_ships_what_the_function_needs(automaton_package):
+    pkg = automaton_package
     files = {p.relative_to(pkg).as_posix() for p in pkg.rglob("*") if p.is_file()}
     assert {"README.md", "template.yaml", "main.tf", "build.sh", "test_local.py", "sample_logs.jsonl.gz", "src/waf_blocker.py", "src/featurizer.py",
-            "src/scoring.py", "src/model.onnx", "src/features.json", "src/inference.json", "src/featurizer.json", "src/requirements.txt"} == files
+            "src/scoring.py", "src/model.onnx", "src/features.json", "src/inference.json", "src/featurizer.json", "src/identity.json",
+            "src/requirements.txt"} == files
     for name in ("waf_blocker", "featurizer", "scoring"):  # the deployed code is the code that built the training data
         assert (pkg / "src" / f"{name}.py").read_text() == runtime.source(name)
     import yaml
@@ -440,15 +667,23 @@ def test_waf_blocker_export_runs_locally_and_ships_what_the_function_needs(bot_j
         pass
     Cfn.add_multi_constructor("!", lambda loader, suffix, node: {suffix: getattr(loader, f"construct_{node.id}")(node)})
     sam = yaml.load((pkg / "template.yaml").read_text(), Loader=Cfn)
-    assert sam["Parameters"]["RuleAction"]["Default"] == "Count" and sam["Parameters"]["BlockMinutes"]["Default"] == 30
+    params = sam["Parameters"]
+    assert params["Mode"]["Default"] == "count" and params["BlockMinutes"]["Default"] == 30 and params["Swarm"]["Default"] == "prod-alb-shop"
+    assert params["Challenge"]["Default"] == "true"
     fn = sam["Resources"]["Blocker"]["Properties"]
     assert fn["FunctionName"] == "shop-blocker" and fn["Handler"] == "waf_blocker.handler" and fn["ReservedConcurrentExecutions"] == 1
-    assert set(sam["Resources"]) == {"BlockedV4", "BlockedV6", "RuleGroup", "State", "Blocker"}
-    text = (pkg / "main.tf").read_text() + (pkg / "README.md").read_text()
-    assert "__" not in text.replace("__init__", ""), "a template placeholder was left unfilled"
+    assert set(sam["Resources"]) == {"CountV4", "CountV6", "ChallengeV4", "ChallengeV6", "BlockV4", "BlockV6", "RuleGroup", "State", "OwnMode", "Blocker"}
+    rules = sam["Resources"]["RuleGroup"]["Properties"]["Rules"]
+    assert [(r["Name"], r["Priority"]) for r in rules] == [("block", 0), ("challenge", 1), ("count", 2)] and rules[0]["Action"] == {"Block": {}}
+    tf = (pkg / "main.tf").read_text()
+    assert 'default     = "prod-alb-shop"' in tf and 'resource "aws_ssm_parameter" "own_mode"' in tf and "ignore_changes = [value]" in tf
+    assert "kms:Decrypt" in tf and "ssm:GetParameters" in tf and "events:PutEvents" in tf and 'default     = true' in tf
+    text = tf + (pkg / "README.md").read_text() + (pkg / "template.yaml").read_text() + (pkg / "test_local.py").read_text()
+    assert "__" not in text.replace("__init__", "").replace("__file__", ""), "a template placeholder was left unfilled"
     out = subprocess.run([sys.executable, "test_local.py"], cwd=pkg, capture_output=True, text=True, check=True)
     summary = json.loads(out.stdout)["waf_blocker"]
-    assert summary["dry_run"] is True and summary["candidates"] >= 1 and "would be blocked" in out.stderr
+    assert summary["dry_run"] is True and summary["ceiling"] == "block" and summary["candidates"] >= 1 and "would be acted on" in out.stderr
+    assert all(a["level"] == "block" for a in summary["new_actions"])
 
 
 def test_blocker_export_needs_a_model_trained_on_logs(classification_dataset):
@@ -462,4 +697,5 @@ def test_blocker_export_needs_a_model_trained_on_logs(classification_dataset):
 def test_the_waf_recipe_describes_a_valid_pipeline():
     r = recipes.get("waf-bot-blocker")
     spec = traffic.validate_spec(r["dataset"]["spec"])
-    assert spec["featurizer"]["source"] == "waf" and r["export"]["exporter"] == "waf_blocker" and r["train"]["max_false_positive_rate"] > 0
+    assert spec["featurizer"]["source"] == "waf" and r["export"]["exporter"] == "waf_blocker"
+    assert 0 < r["train"]["block_max_false_positive_rate"] < r["train"]["max_false_positive_rate"]

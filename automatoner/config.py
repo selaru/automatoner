@@ -43,6 +43,34 @@ def tools_dir() -> Path: return subdir("tools")
 def tasks_dir() -> Path: return subdir("tasks")
 
 
+# --- limits ---------------------------------------------------------------------------------------
+
+def _mb(env: str, default: int) -> int:
+    try:
+        return max(1, int(os.environ.get(env, default))) * 1024 * 1024
+    except ValueError:
+        return default * 1024 * 1024
+
+
+def max_upload_bytes() -> int:
+    """Largest upload the web interface accepts, all files of one request together. AUTOMATONER_MAX_UPLOAD_MB, default 500."""
+    return _mb("AUTOMATONER_MAX_UPLOAD_MB", 500)
+
+
+def max_unpacked_bytes() -> int:
+    """Largest size an uploaded archive (zip, gzip) may unpack to. AUTOMATONER_MAX_UNPACKED_MB, default 4000."""
+    return _mb("AUTOMATONER_MAX_UNPACKED_MB", 4000)
+
+
+def max_running_jobs() -> int:
+    """Training jobs that may run at once; 0 means no limit. AUTOMATONER_MAX_RUNNING_JOBS wins over the setting."""
+    env = os.environ.get("AUTOMATONER_MAX_RUNNING_JOBS", "").strip()
+    try:
+        return max(0, int(env)) if env else max(0, int(load_settings().get("max_running_jobs", 2)))
+    except (TypeError, ValueError):
+        return 2
+
+
 # --- settings -----------------------------------------------------------------------------------
 
 SECRET_KEYS = {"hf_token", "anthropic_api_key", "gemini_api_key", "openai_api_key", "openrouter_api_key"}
@@ -63,6 +91,7 @@ DEFAULTS: dict[str, Any] = {
     },
     "enabled_extras": [],
     "local_only": False,
+    "max_running_jobs": 2,
 }
 _lock = threading.Lock()
 
@@ -103,6 +132,13 @@ def save_settings(update: dict[str, Any]) -> dict[str, Any]:
     if "local_only" in update and local_only_locked() and bool(update["local_only"]) != local_only():
         raise ValueError("local-only mode is fixed by the AUTOMATONER_LOCAL_ONLY environment variable on this server")
     changed: list[str] = []
+    if "max_running_jobs" in update:
+        try:
+            update = {**update, "max_running_jobs": int(update["max_running_jobs"])}
+        except (TypeError, ValueError):
+            raise ValueError("max_running_jobs must be a whole number") from None
+        if not 0 <= update["max_running_jobs"] <= 64:
+            raise ValueError("max_running_jobs must be between 0 and 64")
     for k, v in update.items():
         if k not in DEFAULTS:
             continue
@@ -132,6 +168,8 @@ def public_settings() -> dict[str, Any]:
     s = load_settings()
     out = {k: v for k, v in s.items() if k not in SECRET_KEYS}
     out["local_only"], out["local_only_locked"] = local_only(), local_only_locked()
+    out["max_running_jobs"] = max_running_jobs()
+    out["max_running_jobs_locked"] = os.environ.get("AUTOMATONER_MAX_RUNNING_JOBS", "").strip() != ""
     for k in SECRET_KEYS:
         out[f"{k}_set"] = bool(s.get(k))
     return out

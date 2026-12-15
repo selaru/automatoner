@@ -4,7 +4,6 @@ from __future__ import annotations
 import io
 import json
 import shutil
-import zipfile
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -21,6 +20,7 @@ from .synth import llm as synth_llm
 from .synth import tabular as synth_tabular
 from .synth import traffic as synth_traffic
 from ..runtime import featurizer
+from ..training.features import MAX_CATEGORIES
 
 
 SPLITS = ("random", "time", "group")
@@ -82,10 +82,15 @@ def _finish(ds_id: str, *, name: str, category: str, source: str, rows: list[dic
         ignored_ids = [c for c in dict.fromkeys([*(options.get("ignore_columns") or []), time_col, group_col]) if c and c in df.columns and c != label]
         features = [c for c in df.columns if c != label and c not in ignored_ids]
         numeric = [c for c in features if pd.api.types.is_numeric_dtype(df[c])]
-        categorical = [c for c in features if c not in numeric and df[c].nunique() <= 50]
-        ignored = [c for c in features if c not in numeric and c not in categorical]
+        distinct = {c: int(df[c].nunique()) for c in features if c not in numeric}
+        # a text column is a category when its values repeat; one that is different on nearly every row is an identifier
+        categorical = [c for c in distinct if distinct[c] <= 50 or distinct[c] <= len(df) / 2]
+        wide = [c for c in categorical if distinct[c] > MAX_CATEGORIES]
+        if wide:
+            rep.warnings.append(f"columns with many distinct values {wide}: training keeps the {MAX_CATEGORIES} most common of each and counts the rest as 'other'")
+        ignored = [c for c in distinct if c not in categorical]
         if ignored:
-            rep.warnings.append(f"ignored high-cardinality text columns: {ignored}")
+            rep.warnings.append(f"ignored text columns that look like identifiers (different on most rows): {ignored}")
         if not numeric and not categorical:
             rep.errors.append("no usable feature columns")
         if len(df) < 50:
@@ -230,10 +235,10 @@ def import_logs(name: str, category: str, uploads: list[tuple[str, bytes]], opti
         if safe == labels_name or (not labels_name and safe.lower() == "labels.csv"):
             label_blob = data
         elif safe.lower().endswith(".zip"):
-            with zipfile.ZipFile(io.BytesIO(data)) as zf:
-                logs += [zf.read(i) for i in zf.infolist() if not i.is_dir()]
+            logs += ifiles.read_zip_members(data)
         else:
             logs.append(data)
+    logs = [ifiles.gunzip(data) for data in logs]  # bounded, unlike a plain decompress: a small upload cannot fill the memory
     if labels_name and label_blob is None:
         raise ValueError(f"labels file {labels_name!r} was not uploaded")
     if not logs:
@@ -367,6 +372,17 @@ def start_synthetic(name: str, category: str, spec: dict[str, Any], *, provider:
 
     task = tasks.start("dataset", f"Generate {name}", run, id=f"gen-{ds_id}")
     return task, ds_id
+
+
+def mark_interrupted() -> int:
+    """On startup, settle datasets left in 'generating' by a process that is gone. Returns how many."""
+    n = 0
+    for d in db.list_("datasets"):
+        if d.get("status") == "generating" and tasks.get(f"gen-{d['id']}") is None:
+            db.update("datasets", d["id"], only_if=lambda doc: doc.get("status") == "generating", status="error",
+                      error="generation was interrupted (the server stopped). Generate the dataset again.")
+            n += 1
+    return n
 
 
 # --- read ----------------------------------------------------------------------------------------

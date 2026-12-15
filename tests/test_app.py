@@ -5,7 +5,6 @@ import sys
 import time
 
 import pytest
-import yaml
 from fastapi.testclient import TestClient
 
 from automatoner import config, recipes

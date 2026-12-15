@@ -2,13 +2,10 @@ import json
 import subprocess
 import sys
 
-import numpy as np
-import pandas as pd
 import pytest
 
 from automatoner import config
 from automatoner.export import service as exports
-from automatoner.store import db
 from automatoner.training import runner
 from conftest import needs_text, wait_job, wait_task
 

@@ -61,12 +61,13 @@ function TradeOff({ points, category }: { points: any[]; category: string }) {
     <>
       <h2>Trade-off</h2>
       <p className="small muted" style={{ marginTop: 0 }}>Each row is a threshold chosen on the validation split for that budget, then measured on the test split.
-        The highlighted row is the one this model uses. Set "Max false-positive rate" when training to pick another.</p>
+        Highlighted rows are the ones this model uses: where it starts to flag, and, if a stricter bar was set, where it is sure enough to block.
+        Set "Max false-positive rate" and "Max false-positive rate for blocking" when training to pick others.</p>
       <div className="tablewrap"><table>
         <thead><tr><th>Budget</th><th>False positives</th><th>Precision</th><th>Caught (recall)</th><th>Share flagged</th>{category === "tabular_classification" && <th>Threshold</th>}</tr></thead>
         <tbody>{points.map((p, i) => (
-          <tr key={i} style={p.chosen ? { fontWeight: 600, background: "var(--accent-soft, rgba(47,125,91,0.12))" } : undefined}>
-            <td>{p.target}{p.chosen ? " (in use)" : ""}</td><td>{pct(p.false_positive_rate)}</td><td>{pct(p.precision)}</td><td>{pct(p.recall)}</td><td>{pct(p.flagged_share)}</td>
+          <tr key={i} style={p.chosen || p.block ? { fontWeight: 600, background: "var(--accent-soft, rgba(47,125,91,0.12))" } : undefined}>
+            <td>{p.target}{p.chosen && p.block ? " (flags and blocks)" : p.chosen ? " (flags)" : p.block ? " (blocks)" : ""}</td><td>{pct(p.false_positive_rate)}</td><td>{pct(p.precision)}</td><td>{pct(p.recall)}</td><td>{pct(p.flagged_share)}</td>
             {category === "tabular_classification" && <td>{p.threshold.toFixed(4)}</td>}</tr>))}</tbody></table></div>
     </>
   );
@@ -155,6 +156,7 @@ export default function JobPage() {
       {metrics && Object.keys(metrics).length > 0 && <><h2>Results</h2><MetricsTable metrics={metrics} />
         {job.manifest?.size_bytes && <p className="small muted">Model files: {fmtBytes(job.manifest.size_bytes)}{job.manifest.onnx_bytes ? `, ONNX ${fmtBytes(job.manifest.onnx_bytes)}` : ""}</p>}
         {job.manifest?.threshold_source && <p className="small muted">Alert threshold chosen by: {job.manifest.threshold_source}.</p>}
+        {job.manifest?.block_threshold_source && <p className="small muted">Sure enough to block: {job.manifest.block_threshold_source}.</p>}
         {job.manifest?.inference?.positive_class && <p className="small muted">A flag means: <code>{job.manifest.inference.positive_class}</code>.</p>}</>}
       {job.manifest?.operating_points?.length > 0 && <TradeOff points={job.manifest.operating_points} category={job.category} />}
       {job.manifest?.artifacts?.report && <Report id={id} />}

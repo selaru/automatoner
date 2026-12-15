@@ -19,7 +19,18 @@ def load_splits(ctx: TrainContext) -> dict[str, pd.DataFrame]:
 
 def build_features(ctx: TrainContext, train: pd.DataFrame) -> FeatureSpec:
     ds = ctx.dataset
-    return FeatureSpec.fit(train, ds["numeric_columns"], ds["categorical_columns"])
+    spec = FeatureSpec.fit(train, ds["numeric_columns"], ds["categorical_columns"], log_scale=bool(ctx.config.get("log_scale", True)))
+    if spec.log:
+        ctx.log(f"log-scaled (a few values far above the rest): {', '.join(spec.log)}")
+    for c in spec.other:
+        ctx.log(f"{c}: kept the {len(spec.categorical[c]) - 1} most common values, the rest count as 'other'")
+    return spec
+
+
+def feature_fields() -> list[dict[str, Any]]:
+    return [field_("log_scale", "Log-scale heavy-tailed columns", "bool", True, advanced=True,
+                   help="Counts and sizes where a few values dwarf the rest are put on a log scale first. Chosen per column from the training data.")]
+
 
 
 def threshold_by_f1(raw_valid: np.ndarray, y_valid: np.ndarray) -> float | None:
@@ -67,6 +78,9 @@ def decision_fields(anomaly: bool = False) -> list[dict[str, Any]]:
                help="Raise the bar until at most this share of normal rows is flagged on the validation split. 0.001 means 1 in 1000. 0 turns it off."),
         field_("min_precision", "Min precision", "float", 0.0, min=0.0, max=1.0,
                help="Raise the bar until at least this share of flags is right on the validation split. 0 turns it off."),
+        field_("block_max_false_positive_rate", "Max false-positive rate for blocking", "float", 0.0, min=0.0, max=0.5,
+               help="A second, stricter bar for the strongest action (the WAF blocker blocks above it and only challenges below). "
+                    "0 uses the same bar as a flag."),
     ]
     if not anomaly:
         fields.append(field_("positive_class", "Class to flag", "text", "", advanced=True,
@@ -130,7 +144,7 @@ def flag_metrics(flagged: np.ndarray, positive: np.ndarray) -> dict[str, float]:
 
 
 def operating_points(valid_score: np.ndarray, valid_pos: np.ndarray, test_score: np.ndarray, test_pos: np.ndarray,
-                     chosen: float | None, chosen_note: str = "") -> list[dict[str, Any]]:
+                     chosen: float | None, chosen_note: str = "", block: float | None = None) -> list[dict[str, Any]]:
     """The trade-off table: a threshold picked on validation for each false-positive budget, then measured on test."""
     n_neg = int((~np.asarray(valid_pos, dtype=bool)).sum())
     rows: list[dict[str, Any]] = []
@@ -149,12 +163,26 @@ def operating_points(valid_score: np.ndarray, valid_pos: np.ndarray, test_score:
             rows.append({"target": asked, "threshold": chosen})
         else:
             match["target"] = asked  # several budgets can land on one threshold; show the one that was asked for
+    if block is not None and not any(r["threshold"] == block for r in rows):
+        rows.append({"target": "blocking", "threshold": block})
     rows.sort(key=lambda r: -r["threshold"])
     for r in rows:
         m = flag_metrics(np.asarray(test_score) >= r["threshold"], test_pos)
         r.update({"false_positive_rate": m["false_positive_rate"], "precision": m["flag_precision"], "recall": m["flag_recall"],
-                  "flagged_share": m["flagged_share"], "chosen": chosen is not None and r["threshold"] == chosen})
+                  "flagged_share": m["flagged_share"], "chosen": chosen is not None and r["threshold"] == chosen,
+                  "block": block is not None and r["threshold"] == block})
     return rows
+
+
+def block_threshold(cfg: dict[str, Any], score: np.ndarray, positive: np.ndarray, flag_threshold: float | None) -> tuple[float | None, str]:
+    """The stricter threshold above which a flag is sure enough for the strongest action. Never below the flag threshold."""
+    budget = float(cfg.get("block_max_false_positive_rate") or 0)
+    if budget <= 0:
+        return None, ""
+    thr, note = pick_threshold(score, positive, max_fpr=budget)
+    if thr is None:
+        return None, ""
+    return (max(thr, flag_threshold) if flag_threshold is not None else thr), note
 
 
 def anomaly_threshold(cfg: dict[str, Any], raw_valid: np.ndarray | None, y_valid: np.ndarray | None) -> tuple[float | None, str]:
@@ -167,14 +195,25 @@ def anomaly_threshold(cfg: dict[str, Any], raw_valid: np.ndarray | None, y_valid
     return threshold_by_f1(raw_valid, y_valid), "best F1 on the validation split"
 
 
-def anomaly_points(raw: dict[str, tuple[np.ndarray, np.ndarray | None]], thr: float, note: str) -> list[dict[str, Any]] | None:
+def anomaly_block_threshold(cfg: dict[str, Any], raw: dict[str, tuple[np.ndarray, np.ndarray | None]], thr: float, lo: float, hi: float) -> tuple[float | None, float | None, str]:
+    """(threshold on the 0..1 score, the same on raw scores, how it was chosen) for the strongest action of an anomaly model."""
+    sv, yv = raw.get("valid", (None, None))
+    if sv is None or yv is None or len(set(yv.tolist())) < 2:
+        return None, None, ""
+    strict, note = block_threshold(cfg, sv, yv == 1, thr)
+    if strict is None:
+        return None, None, ""
+    return float(min(1.0, max(0.5, (strict - lo) / (hi - lo)))), strict, note
+
+
+def anomaly_points(raw: dict[str, tuple[np.ndarray, np.ndarray | None]], thr: float, note: str, block: float | None = None) -> list[dict[str, Any]] | None:
     """Trade-off table for an anomaly model; raw maps split name to (scores, 0/1 labels)."""
     if "valid" not in raw or "test" not in raw:
         return None
     (sv, yv), (st, yt) = raw["valid"], raw["test"]
     if yv is None or yt is None or len(set(yv.tolist())) < 2 or len(set(yt.tolist())) < 2:
         return None
-    return operating_points(sv, yv == 1, st, yt == 1, thr, note)
+    return operating_points(sv, yv == 1, st, yt == 1, thr, note, block)
 
 
 def positive_class(cfg: dict[str, Any], dataset: dict[str, Any], classes: list[str], y_train: np.ndarray) -> str | None:
@@ -251,18 +290,29 @@ def evaluate_classifier(ctx: TrainContext, classes: list[str], spec: FeatureSpec
                 inference["threshold"] = threshold
                 extras["threshold_source"] = note
                 ctx.log(f"flag {name!r} when its probability is at least {threshold:.4f} ({note})")
-    elif cfg.get("max_false_positive_rate") or cfg.get("min_precision"):
+    elif cfg.get("max_false_positive_rate") or cfg.get("min_precision") or cfg.get("block_max_false_positive_rate"):
         raise ValueError(f"with {len(classes)} classes, set positive_class to say which one a flag means")
+    strict = None
+    if pos is not None and "valid" in scored:
+        yv, pv = scored["valid"]
+        strict, strict_note = block_threshold(cfg, pv[:, pos], yv == pos, threshold)
+        if strict is not None:
+            inference["block_threshold"] = strict
+            extras["block_threshold_source"] = strict_note
+            ctx.log(f"sure enough to block at {strict:.4f} ({strict_note})")
     metrics: dict[str, Any] = {}
     for split, (y, proba) in scored.items():
         pred = decide(proba, pos, threshold)
         metrics[split] = classification_metrics(y, pred, proba, classes)
         if pos is not None:
             metrics[split].update(flag_metrics(pred == pos, y == pos))
+            if strict is not None:
+                sure = flag_metrics((pred == pos) & (proba[:, pos] >= strict), y == pos)
+                metrics[split].update(block_precision=sure["flag_precision"], block_recall=sure["flag_recall"], block_false_positive_rate=sure["false_positive_rate"])
     if pos is not None and "valid" in scored and "test" in scored:
         (yv, pv), (yt, pt) = scored["valid"], scored["test"]
         if len(set((yv == pos).tolist())) == 2 and len(set((yt == pos).tolist())) == 2:
-            extras["operating_points"] = operating_points(pv[:, pos], yv == pos, pt[:, pos], yt == pos, threshold, note)
+            extras["operating_points"] = operating_points(pv[:, pos], yv == pos, pt[:, pos], yt == pos, threshold, note, strict)
     return inference, metrics, extras
 
 

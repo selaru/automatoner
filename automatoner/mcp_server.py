@@ -174,6 +174,12 @@ def build_server(policy: Policy | None = None) -> MCPServer:
         return ops.export_result(export_id)
 
     @tool(annotations=RO)
+    def compare_jobs(job_ids: list[str]) -> dict[str, Any]:
+        """Compare finished jobs side by side: test metrics, model size, training time and the settings that differ, ranked by the category's main metric ('primary'). Use it after training several models or settings on the same dataset."""
+        from . import compare
+        return compare.compare(job_ids)
+
+    @tool(annotations=RO)
     def score_records(job_id: str, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Score up to 200 records with a finished tabular job. Each record is an object keyed by the model's feature columns (see get_dataset). Returns label or anomaly score, whether it is flagged, and the reason for each flag."""
         from . import predict

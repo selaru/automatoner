@@ -1,6 +1,6 @@
 """Command line: everything the web UI does, for scripts and terminals.
 
-  automatoner serve | doctor | models | download | datasets | train | predict | jobs | export | recipes | mcp
+  automatoner serve | doctor | models | download | datasets | train | sweep | compare | predict | jobs | export | recipes | mcp
 
 Add --json to list and show commands for machine-readable output. Exit code 0 means success, 1 failure, 2 bad usage.
 """
@@ -10,7 +10,6 @@ import argparse
 import getpass
 import json
 import sys
-import time
 import webbrowser
 from typing import Any
 
@@ -241,6 +240,49 @@ def cmd_train(a: argparse.Namespace) -> int:
     return 0 if final["status"] == "done" else 1
 
 
+def print_comparison(c: dict[str, Any]) -> None:
+    shown = [m for m in c["metrics"] if m != c["primary"]][:5]
+    rows = []
+    for r in c["jobs"]:
+        row = {"job": r["id"], "model": r["model"], "status": r["status"]}
+        for m in ([c["primary"]] if c["primary"] else []) + shown:
+            v = r["metrics"].get(m)
+            row[m] = "" if v is None else (f"{v:.4f}" if isinstance(v, float) else str(v)) + ("*" if c["best"].get(m) == r["id"] and len(c["jobs"]) > 1 else "")
+        row["size"] = "" if not r["size_bytes"] else f"{r['size_bytes'] / 1024:.0f} KB"
+        row["seconds"] = r["seconds"]
+        row["settings"] = " ".join(f"{k}={v}" for k, v in r["settings"].items())
+        rows.append(row)
+    table(rows, list(rows[0]))
+    print(f"\nranked by {c['primary']}; * marks the best in each column" if c["primary"] else "")
+    for n in c["notes"]:
+        print("note: " + n)
+
+
+def cmd_compare(a: argparse.Namespace) -> int:
+    from . import compare
+    c = compare.compare(a.jobs)
+    out_json(c) if a.json else print_comparison(c)
+    return 0
+
+
+def cmd_sweep(a: argparse.Namespace) -> int:
+    from . import compare
+    models = [m.strip() for m in a.models.split(",") if m.strip()] if a.models else None
+    grid = parse_json_arg(a.grid, "--grid")
+    cfg = parse_json_arg(a.config, "--config")
+    if a.plan:
+        jobs = compare.plan(a.dataset, models, grid, cfg)
+        out_json(jobs) if a.json else table([{"model": j["model"], "trainer": j["trainer"], "settings": json.dumps(j["config"])} for j in jobs], ["model", "trainer", "settings"])
+        return 0
+    t = compare.start_sweep(a.dataset, models, grid, cfg)
+    res = ops.wait_task(t.id, on_log=log_line)
+    if res["status"] != "done":
+        print(f"failed: {res['error']}", file=sys.stderr)
+        return 1
+    out_json(res["result"]) if a.json else print_comparison(res["result"]["comparison"])
+    return 0
+
+
 def cmd_predict(a: argparse.Namespace) -> int:
     from . import predict
     if a.record:
@@ -262,11 +304,15 @@ def cmd_predict(a: argparse.Namespace) -> int:
         out_json(summary)
         return 0
     print(f"{summary['rows']} rows scored, {summary['flagged']} flagged ({summary['flagged_share'] * 100:.2f}%)")
+    seen = summary.get("inputs") or {}
+    if seen.get("missing_values") or seen.get("unknown_categories") or seen.get("feature_shift", 0) >= 1:
+        print(f"inputs differ from the training data: {seen['missing_values']} missing values, {seen['unknown_categories']} values never seen in training, "
+              f"numeric columns shifted by {seen['feature_shift']:.2f} standard deviations on average")
     if a.logs:
         print(f"{summary['lines']} log lines ({summary['skipped_lines']} unreadable), {summary['clients']} clients with enough requests, "
               f"{summary['clients_flagged']} flagged at least once")
-        print(f"{summary['would_block']} would be blocked (flagged in {summary['min_windows']} or more {summary['window_seconds']}-second windows):")
-        table([c for c in summary["top"] if c["would_block"]][:a.top], ["ip", "flagged_windows", "windows", "requests", "max_score", "reason"])
+        print(f"{summary['would_block']} would be acted on (flagged in {summary['min_windows']} or more {summary['window_seconds']}-second windows):")
+        table([c for c in summary["top"] if c["would_block"]][:a.top], ["ip", "level", "flagged_windows", "windows", "requests", "max_score", "reason"])
     if a.out:
         print(f"every row with its score: {a.out}")
     return 0
@@ -401,6 +447,13 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--out", help="write every row with its score to this CSV"); pr.add_argument("--top", type=int, default=20)
     pr.add_argument("--min-windows", type=int, default=2, help="with --logs: flagged windows before a client counts as blocked")
 
+    cp = add("compare", "compare finished jobs side by side", cmd_compare)
+    cp.add_argument("jobs", nargs="+", help="job ids")
+    sw = add("sweep", "train several models or settings on one dataset and rank them", cmd_sweep)
+    sw.add_argument("--dataset", required=True); sw.add_argument("--models", help="comma-separated model ids (default: every model that can train on this dataset now)")
+    sw.add_argument("--grid", help='JSON of settings to try, for example {"num_leaves": [15, 31]}'); sw.add_argument("--config", help="JSON of settings every run shares")
+    sw.add_argument("--plan", action="store_true", help="only list the runs, do not train")
+
     j = add("jobs", "list, show, follow or cancel training jobs", cmd_jobs)
     j.add_argument("action", choices=["list", "show", "log", "cancel"]); j.add_argument("target", nargs="?", help="job id")
     j.add_argument("--limit", type=int, default=20); j.add_argument("--log-lines", type=int, default=0); j.add_argument("--lines", type=int, default=60)
@@ -428,7 +481,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not getattr(args, "fn", None):
         args = parser.parse_args(["serve"])
-    actor = audit.set_actor(f"cli:{getpass.getuser()}")
+    audit.set_actor(f"cli:{getpass.getuser()}")
     if args.fn not in (cmd_audit, cmd_token, cmd_serve):
         audit.record("cli", command=" ".join(str(x) for x in (argv if argv is not None else sys.argv[1:])[:2]))
     try:

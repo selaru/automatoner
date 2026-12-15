@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from typing import Any
 
-import numpy as np
 
 from .. import tabular_common as tc
 from ..base import TrainContext, dir_size, field_, write_manifest
@@ -23,6 +22,7 @@ class LightGBMPlugin:
                 field_("balanced", "Balance classes", "bool", True),
                 field_("early_stopping", "Early stopping rounds", "int", 30, min=0, max=500, help="Uses the validation split. 0 turns it off."),
                 *tc.decision_fields(),
+                *tc.feature_fields(),
                 field_("seed", "Random seed", "int", 42, advanced=True)]
 
     def run(self, ctx: TrainContext) -> dict[str, Any]:

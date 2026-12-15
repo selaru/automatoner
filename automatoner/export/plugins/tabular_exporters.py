@@ -15,7 +15,7 @@ TABULAR_CATEGORIES = ("tabular_anomaly", "tabular_classification")
 
 def _sample_event(ctx: ExportContext) -> dict[str, Any]:
     f = json.loads(ctx.artifact_path("features").read_text(encoding="utf-8"))
-    rec: dict[str, Any] = {c: round(f["mean"][c], 4) for c in f["numeric"]}
+    rec: dict[str, Any] = {c: round(f["median"][c], 4) for c in f["numeric"]}
     for c, vals in f["categorical"].items():
         rec[c] = vals[0]
     return {"record": rec}
@@ -44,15 +44,60 @@ def _copy_runtime_files(ctx: ExportContext, dest) -> None:
     write(dest / "test_local.py", T.TEST_LOCAL)
 
 
+def _layer_requirements() -> str:
+    """Pin the layer to the versions the model was checked with here, so the function scores exactly as training did."""
+    from importlib import metadata
+    lines = []
+    for pkg, floor in (("onnxruntime", "1.18"), ("numpy", "1.26")):
+        try:
+            lines.append(f"{pkg}=={metadata.version(pkg)}")
+        except metadata.PackageNotFoundError:
+            lines.append(f"{pkg}>={floor}")
+    return "\n".join(lines) + "\n"
+
+
+def build_layer(requirements, dest_zip, log=print) -> None:
+    """Download the Lambda (Python 3.12, arm64) builds of the requirements and zip them as a layer. Needs internet."""
+    import shutil
+    import subprocess
+    import sys
+    import tempfile
+    import zipfile
+    with tempfile.TemporaryDirectory() as tmp:
+        target = f"{tmp}/python"
+        uv = shutil.which("uv")
+        if uv:
+            cmd = [uv, "pip", "install", "--quiet", "--target", target, "--python-platform", "aarch64-manylinux_2_28", "--python-version", "3.12",
+                   "--only-binary", ":all:", "-r", str(requirements)]
+        else:
+            cmd = [sys.executable, "-m", "pip", "install", "--quiet", "--platform", "manylinux_2_28_aarch64", "--platform", "manylinux2014_aarch64", "--implementation", "cp",
+                   "--python-version", "3.12", "--only-binary=:all:", "--target", target, "-r", str(requirements)]
+        log("downloading onnxruntime and numpy for Lambda (Python 3.12, arm64)")
+        try:
+            done = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise ExportError(f"could not build the dependency layer ({e}). Export without 'Include the dependency layer' and run build_layer.sh later.") from e
+        if done.returncode != 0:
+            tail = " ".join((done.stderr or done.stdout).strip().splitlines()[-3:])
+            raise ExportError(f"could not build the dependency layer: {tail}. Export without 'Include the dependency layer' and run build_layer.sh later.")
+        from pathlib import Path
+        with zipfile.ZipFile(dest_zip, "w", zipfile.ZIP_DEFLATED) as z:
+            for f in sorted(Path(tmp).rglob("*")):
+                if f.is_file() and "__pycache__" not in f.parts:
+                    z.write(f, f.relative_to(tmp).as_posix())
+
+
 class LambdaZip(Exporter):
     id = "lambda_zip"
     name = "AWS Lambda (zip)"
-    blurb = "handler, ONNX model, SAM and Terraform snippets, arm64. Add onnxruntime as a layer."
+    blurb = "handler, ONNX model, SAM and Terraform with the role and the dependency layer, arm64. Deploys as it is."
     needs_artifacts = ("onnx", "features", "inference")
     categories = TABULAR_CATEGORIES
     options = (
         {"key": "function_name", "label": "Function name", "type": "text", "default": ""},
         {"key": "memory", "label": "Memory (MB)", "type": "int", "default": 256},
+        {"key": "build_layer", "label": "Include the dependency layer", "type": "bool", "default": False,
+         "help": "Downloads onnxruntime and numpy for Lambda now (about 40 MB, needs internet), so Terraform can deploy without a build step."},
     )
 
     def export(self, ctx: ExportContext) -> dict[str, Any]:
@@ -66,12 +111,20 @@ class LambdaZip(Exporter):
             copy(pkg / name, code / name)
         zip_dir(code, ctx.out_dir / zip_name)
         write(pkg / "template.yaml", T.SAM_TEMPLATE.format(description=f"{ctx.job['model_name']} scorer", logical=re.sub(r"[^A-Za-z0-9]", "", fn.title()) or "Scorer",
-                                                          function_name=fn, memory=memory))
+                                                          function_name=fn, memory=memory, zip_name=zip_name))
         write(pkg / "main.tf", T.TERRAFORM.format(tf_name=fn.replace("-", "_"), function_name=fn, zip_name=zip_name, memory=memory))
+        write(pkg / "layer" / "requirements.txt", _layer_requirements())
+        write(pkg / "build_layer.sh", T.BUILD_LAYER_SH)
+        built = bool(ctx.options.get("build_layer"))
+        if built:
+            build_layer(pkg / "layer" / "requirements.txt", pkg / "layer.zip", ctx.log)
         features = json.loads((pkg / "features.json").read_text(encoding="utf-8"))
-        write(pkg / "README.md", T.LAMBDA_README.format(title=f"{fn} for AWS Lambda", job_id=ctx.job["id"], model_name=ctx.job["model_name"],
-                                                        dataset_name=ctx.job["dataset_name"], metrics_block=_metrics_block(ctx), zip_name=zip_name,
-                                                        columns=", ".join(features["numeric"] + list(features["categorical"]))))
+        write(pkg / "README.md", T.LAMBDA_README.format(
+            title=f"{fn} for AWS Lambda", job_id=ctx.job["id"], model_name=ctx.job["model_name"], dataset_name=ctx.job["dataset_name"],
+            metrics_block=_metrics_block(ctx), zip_name=zip_name, columns=", ".join(features["numeric"] + list(features["categorical"])),
+            layer_step="" if built else "sh build_layer.sh         # makes layer.zip (needs pip and zip)\n",
+            layer_note="`layer.zip` is included, so nothing needs building." if built else
+            "The layer comes from `layer.zip`, which `build_layer.sh` downloads and packs; export again with \"Include the dependency layer\" to get it ready-made."))
         copy(ctx.out_dir / zip_name, pkg / zip_name)
         (ctx.out_dir / zip_name).unlink()
         shutil_rmtree(code)
