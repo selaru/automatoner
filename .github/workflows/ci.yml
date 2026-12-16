@@ -2,20 +2,72 @@ name: tests
 on: [push, pull_request]
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uvx ruff check .
+
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest]
+        python: ["3.11", "3.12", "3.13"]
+        include:
+          - {os: macos-latest, python: "3.12"}
+          - {os: windows-latest, python: "3.12"}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - run: uv python install 3.12
+      - run: uv python install ${{ matrix.python }}
       - name: OpenMP for LightGBM on macOS
         if: runner.os == 'macOS'
         run: brew install libomp
-      - run: uv sync --extra tabular --extra mcp --extra dev
+      - run: uv sync --python ${{ matrix.python }} --extra tabular --extra mcp --extra dev
       # Heavy trainers (text, mlx, speech) are covered by tests/test_slow_real_models.py, which is opt-in (AUTOMATONER_SLOW=1).
-      - run: uv run pytest -q --ignore=tests/test_slow_real_models.py
+      - run: uv run --no-sync pytest -q --ignore=tests/test_slow_real_models.py
+
+  web:
+    # The built interface is committed (automatoner/web/dist) so `pip install` needs no Node. This checks it matches the source.
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: web/.nvmrc
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - name: The committed build is up to date
+        run: |
+          git add -A ../automatoner/web/dist
+          git diff --cached --exit-code --stat -- ../automatoner/web/dist || {
+            echo "::error::automatoner/web/dist does not match web/src. Run 'npm run build' in web/ and commit the result."; exit 1; }
+
+  audit:
+    # Known vulnerabilities in what is locked. Dependabot raises the fixes; this makes a pull request that adds one fail.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Python dependencies
+        run: |
+          uv export --frozen --all-extras --no-emit-project --format requirements-txt -o requirements-audit.txt
+          uvx pip-audit --requirement requirements-audit.txt --require-hashes --disable-pip
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: web/.nvmrc
+      - name: Web dependencies
+        working-directory: web
+        run: npm audit --audit-level=high

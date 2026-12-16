@@ -37,6 +37,8 @@ export interface Dataset {
   id: string; name: string; category: string; source: string; status: string; rows?: number; splits?: Record<string, number>;
   columns?: string[]; label_column?: string | null; report?: { errors: string[]; warnings: string[]; dropped: number }; created: string; error?: string;
   format?: string; labels?: string[];
+  split?: { by: string; time_column?: string | null; group_column?: string | null };
+  featurizer?: { source: string; window_seconds: number; min_requests: number; features: string[] };
 }
 export interface Job {
   id: string; status: string; model_id: string; model_name: string; dataset_id: string; dataset_name: string; trainer: string; category: string;

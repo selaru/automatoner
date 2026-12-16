@@ -61,6 +61,41 @@ def split_indices(strata: list[str], valid: float, test: float, seed: int) -> tu
     return tr, va, te
 
 
+def split_by_time(order: list[float], valid: float, test: float) -> tuple[list[int], list[int], list[int]]:
+    """Oldest rows train, the next slice validates, the newest test: how a model meets data once it is deployed."""
+    idx = sorted(range(len(order)), key=lambda i: order[i])
+    n = len(idx)
+    n_te = max(1, round(n * test)) if n >= 3 and test > 0 else 0
+    n_va = max(1, round(n * valid)) if n >= 3 and valid > 0 else 0
+    cut = n - n_te - n_va
+    return idx[:cut], idx[cut:cut + n_va], idx[cut + n_va:]
+
+
+def split_by_group(groups: list[str], strata: list[str], valid: float, test: float, seed: int) -> tuple[list[int], list[int], list[int]]:
+    """Every row of a group (one client IP, one customer) lands in the same split, so a model is tested on groups it has not seen.
+
+    Groups are stratified by their most common label, which keeps rare classes present in validation and test.
+    """
+    members: dict[str, list[int]] = defaultdict(list)
+    for i, g in enumerate(groups):
+        members[g].append(i)
+    names = sorted(members)
+    group_strata = []
+    for g in names:
+        counts: dict[str, int] = defaultdict(int)
+        for i in members[g]:
+            counts[strata[i]] += 1
+        group_strata.append(max(sorted(counts), key=lambda k: counts[k]))
+    parts = split_indices(group_strata, valid, test, seed)
+    rng = random.Random(seed)
+    out = []
+    for part in parts:
+        rows = [i for g in part for i in members[names[g]]]
+        rng.shuffle(rows)
+        out.append(rows)
+    return out[0], out[1], out[2]
+
+
 def write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     with path.open("w", encoding="utf-8") as f:
         for r in rows:

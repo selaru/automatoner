@@ -1,9 +1,7 @@
 """Exporters for Cactus .cact models (Needle 3 and Whistle): the archive with or without the engine for a platform."""
 from __future__ import annotations
 
-import json
 import os
-import shutil
 import subprocess
 from pathlib import Path
 from typing import Any

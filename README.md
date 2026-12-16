@@ -92,10 +92,10 @@ Keys are stored on this computer only, in the data folder, readable by your user
 ## How it works
 
 1. **Models.** Nine categories (tabular anomaly, tabular classification, text classification, extraction, tool calling, text to JSON, speech, embeddings, vision). Nothing downloads until you press Download. Models go to the normal Hugging Face cache, so other tools reuse them. Add a Hugging Face token in Settings for gated models.
-2. **Datasets.** Upload CSV, Parquet, JSON or JSONL (or a zip with audio), pull a Hugging Face dataset, or generate one. Generators: a tabular simulator (no LLM needed), and LLM writers for text classification, tool calls and text-to-JSON using Ollama, Claude, Gemini, OpenAI or OpenRouter. Every dataset is validated, de-duplicated and split.
-3. **Train.** One subprocess per job, live log and loss curve, cancel kills the whole process tree.
+2. **Datasets.** Upload CSV, Parquet, JSON or JSONL (or a zip with audio), pull a Hugging Face dataset, or generate one. Tabular models can also be fed raw request logs (AWS WAF, ALB), which become one row per client IP and minute. Generators: a tabular simulator and a web-traffic simulator (no LLM needed), and LLM writers for text classification, tool calls and text-to-JSON using Ollama, Claude, Gemini, OpenAI or OpenRouter. Every dataset is validated, de-duplicated and split: at random, by time, or by group so one client never sits in both training and test.
+3. **Train.** One subprocess per job, live log and loss curve, cancel kills the whole process tree. Tick several jobs to compare them side by side, or let "Compare several models" train every model that fits a dataset and rank them.
 4. **Export.** Only targets that fit the model and this computer are offered, with the reason when one is not.
-5. **Recipes.** One-click pipelines for common small jobs: rhythm watcher, ALB error mix, IAM whisperer, drift sniffer, cost hunter, WAF classifier, and voice command to tool call.
+5. **Recipes.** One-click pipelines for common small jobs: rhythm watcher, ALB error mix, IAM whisperer, drift sniffer, cost hunter, WAF bot blocker, and voice command to tool call.
 
 ## Command line
 
@@ -142,11 +142,23 @@ automatoner download minilm-l6             # models download only when you ask
 
 automatoner datasets generate --category tabular_anomaly --name "checkout" --spec spec.json
 automatoner datasets add data.csv --category tabular_classification --name "events" --label-column label
+automatoner datasets add data.csv --category tabular_anomaly --split-by time --time-column timestamp
+automatoner datasets add waf-logs/ --category tabular_classification --from-logs waf --labels bots.csv --default-label legit
 automatoner datasets list
 automatoner datasets show ds-20261027-101500-ab12cd
 
 automatoner train --model isolation_forest --dataset ds-... --config '{"n_estimators": 200}'
 automatoner train --model isolation_forest --dataset ds-... --no-wait   # prints the job id and returns
+automatoner train --model lightgbm --dataset ds-... --config '{"max_false_positive_rate": 0.001}'
+
+automatoner sweep --dataset ds-...                                        # train every model that fits, then rank them
+automatoner sweep --dataset ds-... --models lightgbm,logistic_regression --grid '{"num_leaves": [15, 31]}'
+automatoner compare job-... job-... job-...                               # metrics, size, time and differing settings
+
+automatoner predict --job job-... rows.csv --out scored.csv       # score a table
+automatoner predict --job job-... --logs waf-2026-12-14.log.gz    # replay logs: who would have been blocked, and why
+automatoner predict --job job-... --record '{"requests": 240, "share_static": 0}'
+
 automatoner jobs list
 automatoner jobs show job-... --log-lines 20
 automatoner jobs log job-... --follow
@@ -154,6 +166,7 @@ automatoner jobs cancel job-...
 
 automatoner export --job job-... --list                      # exports that fit this job, and why others do not
 automatoner export --job job-... --exporter lambda_zip --options '{"function_name": "scorer"}'
+automatoner export --job job-... --exporter lambda_zip --options '{"function_name": "scorer", "build_layer": true}'   # with onnxruntime and numpy for Lambda
 
 automatoner recipes list
 automatoner recipes run rhythm-watcher     # data, model, training and export in one go
@@ -162,7 +175,29 @@ automatoner token create                   # access token for sharing the server
 automatoner audit --limit 20               # who did what
 ```
 
-`--spec` takes the same JSON the Datasets page uses (a simulator spec for tabular data, `{"labels": [...], "per_label": 100}` for text classification, `{"tools": [...], "total": 200}` for tool calling). For tabular data you can instead write `--describe "Lambda behind an ALB for a web shop ..."` and let an LLM design the simulator (needs a provider key in Settings, or Ollama). Training and generation progress prints to the terminal's error stream, so `--json` output stays clean on stdout. A job keeps running if you close the terminal; check it later with `jobs show`.
+`--spec` takes the same JSON the Datasets page uses (a simulator spec or `{"kind": "traffic", ...}` for tabular data, `{"labels": [...], "per_label": 100}` for text classification, `{"tools": [...], "total": 200}` for tool calling). For tabular data you can instead write `--describe "Lambda behind an ALB for a web shop ..."` and let an LLM design the simulator (needs a provider key in Settings, or Ollama). Training and generation progress prints to the terminal's error stream, so `--json` output stays clean on stdout. A job keeps running if you close the terminal; check it later with `jobs show`.
+
+## From request logs to WAF blocks
+
+Automatoner can train a model that tells bots from people per client IP, and export it as a Lambda that keeps an AWS WAF IP set of the clients to block. The quickest way to see all of it is the recipe, which runs on simulated traffic in a few seconds:
+
+```
+automatoner recipes run waf-bot-blocker
+```
+
+The pieces, for when you bring your own logs:
+
+1. **Logs become rows.** `--from-logs waf` (or `alb`, or `requests` for JSON lines with `ts, ip, method, path, status, ua`) reads log files, gzip included, and builds one row per client IP and 60-second window: request count, distinct paths, share of static files, share of login-like paths, share of writes, timing between requests, user agents. Windows with fewer than five requests are skipped. AWS WAF logs do not record the response status, so the 4xx and 5xx shares exist only for ALB logs. The recipe for the rows is saved with the dataset and then with the model, and the same code runs in training, in `predict` and in the exported Lambda.
+2. **Labels.** A classifier needs to know which clients were bots: a CSV with the columns `ip` and `label` (optionally `start` and `end`), plus `--default-label legit` for everyone else. Without labels, train an anomaly model (`--category tabular_anomaly`) on the rows instead.
+3. **No labels yet?** The traffic simulator writes realistic WAF or ALB log lines for shoppers, offices behind one address, a mobile app, scrapers, slow scrapers, credential stuffing and floods, then builds the dataset from those lines. Pick "Web traffic" on the Datasets page or pass `{"kind": "traffic", ...}` as the spec. It is for trying the pipeline and for a first model; train on your own traffic before blocking anyone.
+4. **Honest scores.** Datasets built from logs are split by client IP, so the test score is measured on clients the model has never seen. Use `--split-by time` to test on the newest traffic instead.
+5. **Thresholds set by what a false block costs.** Set "Max false-positive rate" (for example `0.005`) or "Min precision" when training: that is where the model starts to flag. "Max false-positive rate for blocking" (for example `0.001`, one legitimate client-minute in a thousand) is a second, stricter bar: above it the model is sure enough to block; between the two it only challenges. The job page shows the trade-off table: for each budget, the share of bots caught and of legitimate traffic flagged on the test split. A budget finer than the validation split can measure (it needs at least 1 / budget legitimate rows) is reported as such.
+6. **Check before you block.** `automatoner predict --job JOB --logs FILE` replays logs through the model and lists the clients that would have been blocked, each with its reason, for example `share_static is 0 (typical 0.667); distinct_paths is 90 (typical 11)`. The job page has a box to score a single record.
+7. **Export "AWS WAF blocker (Lambda)".** An automaton: a function that runs every minute, reads the newest logs from S3, scores each client, and keeps AWS WAF IP sets equal to the clients it is acting on. It has three levels of action: `count`, `challenge` (a CAPTCHA, only if you turn it on, for web ACLs that serve browsers) and `block`. The package includes Terraform and AWS SAM for the IP sets, a rule group with one rule per level, the DynamoDB table that makes actions expire, and the IAM role. The log bucket may be in another account and encrypted with your own KMS key. Its README covers deployment.
+8. **A ceiling you can change without redeploying.** Every automaton has a ceiling, the most it may do: `paused`, `count`, `challenge` or `block`. It starts at `count`. Changing it moves clients between IP sets within a minute and never edits a WAF rule; `paused` is the off switch. Other safeguards: a client must be flagged in two windows, there is an allowlist, the number of clients acted on is capped, and every decision is logged with its reason.
+9. **Swarms.** Give several automatons the same swarm name (one swarm per web ACL) and they take their ceiling, allowlist and manual overrides from Parameter Store under `/automaton/SWARM/`: one edit pauses or caps them all, and each also has its own entry. A new automaton joins capped at `count`. Blocking has to be permitted separately: a third entry, `max-mode`, says what the swarm may do at most, and until it is set to `block` a swarm gets no further than `challenge`. Restrict who can write that one entry and blocking needs their decision. If the parameters cannot be read, an automaton uses the last ones for ten minutes and then only counts. Alone or in a swarm, each run sends a heartbeat and each decision an event to EventBridge, carrying the model's fingerprint. The formats are in [docs/swarm-protocol.md](docs/swarm-protocol.md); the plan for a separate swarm manager is in [docs/swarm-design.md](docs/swarm-design.md).
+
+Things to know: AWS WAF writes log files to S3 every five minutes, so an action lands about nine minutes after a client starts (about four when logs go through Firehose). Use it behind rate-based rules, not instead of them. Each automaton uses six IP sets. The Terraform and SAM files have not been deployed by Automatoner's tests: the function's logic is tested against simulated logs and fake AWS clients, and the Terraform passes `terraform validate`.
 
 ## Use it from AI agents (MCP)
 
@@ -191,7 +226,7 @@ For hosts configured with a JSON file (Claude Desktop, Cursor and similar):
 }
 ```
 
-**Tools.** Read: `get_limits`, `doctor`, `list_categories`, `list_models`, `list_datasets`, `get_dataset`, `list_recipes`, `list_jobs`, `get_job`, `list_exports`, `get_task`, `get_export`. Act: `download_model`, `add_dataset_from_file`, `generate_dataset`, `start_training`, `cancel_job`, `start_export`, `run_recipe`. Downloads, data generation and exports return a task id to poll with `get_task`; training returns a job id to poll with `get_job`. Errors come back as plain messages the agent can act on.
+**Tools.** Read: `get_limits`, `doctor`, `list_categories`, `list_models`, `list_datasets`, `get_dataset`, `list_recipes`, `list_jobs`, `get_job`, `list_exports`, `get_task`, `get_export`, `compare_jobs`, `score_records`. Act: `download_model`, `add_dataset_from_file`, `generate_dataset`, `start_training`, `cancel_job`, `start_export`, `run_recipe`. Downloads, data generation and exports return a task id to poll with `get_task`; training returns a job id to poll with `get_job`. Errors come back as plain messages the agent can act on.
 
 **Safe by default.** An agent can spend your time, disk and money, so the server restricts it:
 
@@ -271,7 +306,7 @@ The same list is on the Settings page. The log never contains API keys, tokens, 
 
 | Trainer | Models | Exports |
 |---|---|---|
-| scikit-learn, LightGBM | Isolation Forest, One-Class SVM, Random Forest, Logistic Regression, LightGBM | Lambda zip and container, Docker, browser, joblib, ONNX |
+| scikit-learn, LightGBM | Isolation Forest, One-Class SVM, Random Forest, Logistic Regression, LightGBM | Lambda zip and container, Docker, browser, joblib, ONNX; AWS WAF blocker for models trained on request logs |
 | PyTorch | tiny autoencoder | the above plus Core ML |
 | Transformers + PEFT | MiniLM, bge-small, ModernBERT (classification); SmolLM2, Qwen3, LFM2, Gemma (LoRA to JSON or tool calls) | text Lambda, ONNX, Hugging Face folder, GGUF |
 | MLX LM (Apple Silicon) | same small LLMs | Hugging Face folder, GGUF, Apple Core AI (Qwen3 0.6B) |
@@ -280,6 +315,13 @@ The same list is on the Settings page. The log never contains API keys, tokens, 
 Listed in the catalogue but not trainable yet: GLiNER, Moonshine, Whisper, Parakeet (download only), SmolVLM, embeddings.
 
 ## Good to know
+
+- **Tabular features.** Numeric columns are standardised. Counts and sizes where a few values dwarf the rest (the 99th percentile is ten times the median or more) are put on a log scale first; turn that off with the advanced setting "Log-scale heavy-tailed columns". A text column whose values repeat is a category: the 30 most common values are kept and the rest count as "other". A text column that differs on most rows is treated as an identifier and left out.
+- **The Lambda zip deploys as it is.** `sam build --use-container && sam deploy --guided` builds the dependency layer and creates the role. For Terraform, `main.tf` creates the role and the layer; tick "Include the dependency layer" (or run `build_layer.sh`) to get `layer.zip`.
+- **Exported functions report on themselves.** Bad input fails with a message naming the record and the column. Inside Lambda, each call logs one line that CloudWatch turns into metrics in the `Automatoner` namespace: records, flags, score mean and maximum, missing values, values never seen in training, and how far the inputs have drifted from the training data. Set `AUTOMATONER_METRICS=off` on the function to stop it. `automatoner predict` prints the same drift numbers for a file.
+- **Training jobs at once.** Two by default (Settings, or `AUTOMATONER_MAX_RUNNING_JOBS`; 0 removes the limit). One more is refused until a job finishes; recipes and sweeps wait their turn.
+- **Upload limits.** The web interface accepts 500 MB per upload (`AUTOMATONER_MAX_UPLOAD_MB`) and archives may unpack to 4 GB (`AUTOMATONER_MAX_UNPACKED_MB`). The command line reads files from disk and has only the second limit.
+- A dataset or export that was running when the server stopped is marked as failed at the next start, not left "running".
 
 - Needle fine-tuning runs on CPU unless you install Cactus's `metal` or `gpu` extra. On native Windows JAX is CPU only; use WSL2 for an NVIDIA GPU.
 - Local Needle training tunes the full 20 layers, so exporting fewer layers loses accuracy. Check the test score the job reports.
@@ -293,11 +335,14 @@ Listed in the catalogue but not trainable yet: GLiNER, Moonshine, Whisper, Parak
 ```
 cd web && npm install && npm run dev      # UI with hot reload, proxies to the server on 8765
 cd web && npm run build                   # writes automatoner/web/dist, which is committed
-uv run --extra mcp pytest                 # ~45 s: tabular, CLI and MCP
+uv run --extra mcp pytest                 # ~80 s: tabular, CLI, MCP and the WAF pipeline
+uv run ruff check .                       # lint: unused imports, undefined names, real mistakes
 AUTOMATONER_SLOW=1 uv run pytest tests/test_slow_real_models.py -s   # real downloads and training, ~3 min
 ```
 
-Adding a model is an entry in `automatoner/catalogue/catalogue.yaml`. Adding a trainer or exporter is a module in `training/plugins` or `export/plugins` plus a line in the registry.
+CI runs the lint, the tests on Python 3.11 to 3.13 (and 3.12 on macOS and Windows), an audit of the locked Python and npm dependencies, and a check that `automatoner/web/dist` matches `web/src`: after changing the interface, run `npm run build` and commit the result. Dependabot opens grouped update pull requests every week.
+
+Adding a model is an entry in `automatoner/catalogue/catalogue.yaml`. Adding a trainer or exporter is a module in `training/plugins` or `export/plugins` plus a line in the registry. The modules in `automatoner/runtime` are copied as they are into exports, so they must not import anything else from Automatoner.
 
 ## License
 

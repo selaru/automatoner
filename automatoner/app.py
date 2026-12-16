@@ -13,6 +13,8 @@ from fastapi.staticfiles import StaticFiles
 
 from . import __version__, audit, auth, util
 from .api import routes
+from .datasets import service as datasets_service
+from .export import service as exports_service
 from .training import runner
 
 DIST = Path(__file__).resolve().parent / "web" / "dist"
@@ -179,7 +181,10 @@ def create_app(allow_any_host: bool = False, token: str | None = None) -> FastAP
 
     app.include_router(routes.router)
     app.include_router(routes.ws_router)
+    # work a previous server left half done would otherwise show as running for ever
     runner.mark_interrupted()
+    datasets_service.mark_interrupted()
+    exports_service.mark_interrupted()
 
     if (DIST / "index.html").exists():
         app.mount("/assets", StaticFiles(directory=DIST / "assets"), name="assets")

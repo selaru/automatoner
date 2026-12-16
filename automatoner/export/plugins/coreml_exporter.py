@@ -7,16 +7,17 @@ Not offered, and why:
 from __future__ import annotations
 
 import json
-from pathlib import Path
 from typing import Any
 
-from ..base import ExportContext, Exporter, ExportError, copy, describe_files, write, zip_dir
+from ..base import ExportContext, Exporter, copy, describe_files, write, zip_dir
 
 SWIFT_TABULAR = '''# {title} for Core ML
 
 `model.mlpackage` takes a Float32 array `input` of shape [N, {dim}] and returns `{out}`.
-Build the input from `features.json`: for each numeric column (value - mean) / std (median when missing),
-then a one-hot block for each categorical column in the order listed.
+Build the input from `features.json`: for each numeric column take the value (the median when missing), replace it
+with sign(x) * log(1 + |x|) if the column is listed under `log`, then (value - mean) / std. After those comes a one-hot
+block for each categorical column in the order listed; a value not in the list uses the `__other__` slot when the
+column is listed under `other`.
 
 ```swift
 import CoreML

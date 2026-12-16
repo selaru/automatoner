@@ -20,25 +20,25 @@ class SklearnPlugin:
 
     def schema(self, category: str, entry: dict[str, Any]) -> list[dict[str, Any]]:
         algo = (entry.get("defaults") or {}).get("algorithm")
-        f = [field_("seed", "Random seed", "int", 42, advanced=True)]
+        f = tc.feature_fields() + [field_("seed", "Random seed", "int", 42, advanced=True)]
         if algo == "isolation_forest":
             f = [field_("n_estimators", "Trees", "int", 100, min=10, max=1000, help="More trees give steadier scores and a larger model."),
                  field_("contamination", "Expected anomaly share", "float", 0.02, min=0.001, max=0.4,
                         help="Used to place the alert threshold when the data has no labels."),
-                 field_("train_on_normal_only", "Train on normal rows only", "bool", True, help="Needs a 0/1 label column.")] + f
+                 field_("train_on_normal_only", "Train on normal rows only", "bool", True, help="Needs a 0/1 label column.")] + tc.decision_fields(anomaly=True) + f
         elif algo == "one_class_svm":
             f = [field_("nu", "Nu (upper bound on training outliers)", "float", 0.05, min=0.001, max=0.5),
                  field_("max_train_rows", "Max training rows", "int", 10000, min=500, max=50000, help="The SVM is quadratic in rows."),
                  field_("contamination", "Expected anomaly share", "float", 0.02, min=0.001, max=0.4),
-                 field_("train_on_normal_only", "Train on normal rows only", "bool", True)] + f
+                 field_("train_on_normal_only", "Train on normal rows only", "bool", True)] + tc.decision_fields(anomaly=True) + f
         elif algo == "logistic_regression":
             f = [field_("C", "Regularisation C", "float", 1.0, min=0.001, max=1000),
                  field_("max_iter", "Max iterations", "int", 500, min=50, max=5000),
-                 field_("balanced", "Balance classes", "bool", True)] + f
+                 field_("balanced", "Balance classes", "bool", True)] + tc.decision_fields() + f
         elif algo == "random_forest":
             f = [field_("n_estimators", "Trees", "int", 100, min=10, max=1000),
                  field_("max_depth", "Max depth", "int", 12, min=2, max=40, help="Deeper trees make the file bigger."),
-                 field_("balanced", "Balance classes", "bool", True)] + f
+                 field_("balanced", "Balance classes", "bool", True)] + tc.decision_fields() + f
         return f
 
     def run(self, ctx: TrainContext) -> dict[str, Any]:
@@ -78,21 +78,24 @@ class SklearnPlugin:
                 raise ValueError(f"{algo} is not an anomaly detector")
             raw_fn = lambda X: -model.decision_function(X)  # noqa: E731 - higher means more anomalous
             raw_tr = raw_fn(Xtr)
-            y_valid = valid[label].to_numpy() if (valid is not None and label) else None
-            thr = tc.threshold_by_f1(raw_fn(spec.transform(valid)), y_valid) if y_valid is not None else None
+            raw = {name: (raw_fn(spec.transform(df)), df[label].to_numpy() if label else None)
+                   for name, df in (("valid", valid), ("test", test)) if df is not None}
+            thr, source = tc.anomaly_threshold(cfg, *raw.get("valid", (None, None)))
             if thr is None:
                 thr = float(np.quantile(raw_tr, 1 - float(cfg.get("contamination", 0.02))))
-                meta["threshold_source"] = "contamination quantile on training scores"
-            else:
-                meta["threshold_source"] = "best F1 on the validation split"
+                source = "contamination quantile on training scores"
+            meta["threshold_source"] = source
             lo, hi = tc.calibrate(raw_tr, thr)
-            metrics = {}
-            for name, df in (("valid", valid), ("test", test)):
-                if df is not None:
-                    y = df[label].to_numpy() if label else None
-                    metrics[name] = tc.anomaly_metrics(raw_fn(spec.transform(df)), y, thr)
+            strict, strict_raw, strict_note = tc.anomaly_block_threshold(cfg, raw, thr, lo, hi)
+            points = tc.anomaly_points(raw, thr, source, strict_raw)
+            if points:
+                meta["operating_points"] = points
+            metrics = {name: tc.anomaly_metrics(scores, y, thr) for name, (scores, y) in raw.items()}
             inference = {"mode": "anomaly", "onnx_output": "scores", "raw_sign": -1.0, "lo": lo, "hi": hi,
                          "threshold": 0.5, "threshold_raw": thr}
+            if strict is not None:
+                inference["block_threshold"] = strict
+                meta["block_threshold_source"] = strict_note
             onx = to_onnx(model, Xtr[:1], target_opset={"": 17, "ai.onnx.ml": 3})
             sample = spec.transform(test if test is not None else train)[:200]
             parity = tc.onnx_parity(onx.SerializeToString(), sample, model.decision_function(sample), "scores")
@@ -111,14 +114,9 @@ class SklearnPlugin:
             else:
                 raise ValueError(f"{algo} is not a classifier")
             model.fit(spec.transform(train), ytr)
-            metrics = {}
-            for name, df in (("valid", valid), ("test", test)):
-                if df is not None:
-                    X = spec.transform(df); y = df[label].astype(str).map(idx).fillna(-1).astype(int).to_numpy()
-                    keep = y >= 0
-                    proba = model.predict_proba(X[keep])
-                    metrics[name] = tc.classification_metrics(y[keep], proba.argmax(1), proba, classes)
-            inference = {"mode": "classification", "onnx_output": "probabilities", "classes": classes}
+            inference, metrics, extras = tc.evaluate_classifier(ctx, classes, spec, splits, label, model.predict_proba)
+            inference["onnx_output"] = "probabilities"
+            meta.update(extras)
             onx = to_onnx(model, spec.transform(train)[:1], target_opset={"": 17, "ai.onnx.ml": 3}, options={id(model): {"zipmap": False}})
             sample = spec.transform(test if test is not None else train)[:200]
             parity = tc.onnx_parity(onx.SerializeToString(), sample, model.predict_proba(sample), "probabilities")

@@ -1,7 +1,41 @@
 import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { Category, Dataset, FieldDef, Job, Model, get, post } from "../api";
-import { Badge, FieldForm, Notice, Page, Progress } from "../ui";
+import { Badge, FieldForm, Notice, Page, Progress, TaskView, useTask } from "../ui";
+
+/** Train several models, or one model with several settings, on the chosen dataset and rank them. */
+function Sweep({ category, datasetId }: { category: string; datasetId: string }) {
+  const nav = useNavigate();
+  const [open, setOpen] = useState(false);
+  const [models, setModels] = useState<{ id: string; name: string }[]>([]);
+  const [picked, setPicked] = useState<string[]>([]);
+  const [grid, setGrid] = useState("");
+  const [taskId, setTaskId] = useState<string | null>(null);
+  const [err, setErr] = useState("");
+  const task = useTask(taskId);
+  useEffect(() => { if (open && category) get(`/api/sweeps/models?category=${category}`).then((m) => { setModels(m); setPicked(m.map((x: any) => x.id)); }); }, [open, category]);
+  useEffect(() => { if (task?.status === "done" && task.result?.job_ids?.length) nav(`/compare?jobs=${task.result.job_ids.join(",")}`); }, [task?.status]);
+  const start = async () => {
+    setErr("");
+    try { const t = await post("/api/sweeps", { dataset_id: datasetId, models: picked, grid: grid.trim() ? JSON.parse(grid) : {} }); setTaskId(t.id); }
+    catch (e: any) { setErr(e.message); }
+  };
+  if (!open) return <button onClick={() => setOpen(true)} disabled={!datasetId}>Compare several models…</button>;
+  return (
+    <div className="card stack">
+      <div className="row between"><b>Compare several models on this dataset</b><button className="small" onClick={() => { setOpen(false); setTaskId(null); }}>Close</button></div>
+      <div className="small muted">Each ticked model is trained in turn with its default settings, then all runs are ranked on the test split. Models that are not downloaded or whose trainer is not installed are not listed.</div>
+      <div className="row">{models.map((m) => (
+        <label key={m.id} className="check"><input type="checkbox" checked={picked.includes(m.id)} onChange={(e) => setPicked(e.target.checked ? [...picked, m.id] : picked.filter((x) => x !== m.id))} />{m.name}</label>))}
+        {!models.length && <span className="small muted">No model is ready for this category.</span>}</div>
+      <label className="field"><span className="lbl">Settings to try (optional JSON: setting → values). Each applies to the models that have it.</span>
+        <input value={grid} onChange={(e) => setGrid(e.target.value)} placeholder='{"num_leaves": [15, 31], "C": [0.1, 1]}' /></label>
+      {err && <Notice kind="bad">{err}</Notice>}
+      {!taskId && <div><button className="primary" disabled={!picked.length} onClick={start}>Train and compare</button></div>}
+      <TaskView task={task} />
+    </div>
+  );
+}
 
 export default function Train() {
   const nav = useNavigate();
@@ -18,6 +52,7 @@ export default function Train() {
   const [jobs, setJobs] = useState<Job[]>([]);
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
+  const [picked, setPicked] = useState<string[]>([]);
 
   const loadJobs = () => get("/api/jobs").then(setJobs);
   useEffect(() => { get("/api/categories").then((c: Category[]) => { setCats(c); setCat(c[0].id); }); get("/api/trainers").then(setTrainers); loadJobs(); }, []);
@@ -72,17 +107,20 @@ export default function Train() {
         {tinfo && <div className="small muted">Runs on: {tinfo.hardware}</div>}
         {fields.length > 0 && <><h3>Settings</h3><FieldForm fields={fields} values={cfg} onChange={setCfg} /></>}
         {err && <Notice kind="bad">{err}</Notice>}
-        <div><button className="primary" disabled={busy || !modelId || !dsId || !tinfo?.ready || needsDownload || downloading} onClick={start}>{busy ? "Starting..." : "Start training"}</button></div>
+        <div className="row"><button className="primary" disabled={busy || !modelId || !dsId || !tinfo?.ready || needsDownload || downloading} onClick={start}>{busy ? "Starting..." : "Start training"}</button></div>
       </div>
+      <div style={{ marginTop: 12 }}><Sweep category={cat} datasetId={dsId} /></div>
 
-      <h2>Jobs</h2>
+      <div className="row between"><h2>Jobs</h2>
+        <button disabled={picked.length < 2} onClick={() => nav(`/compare?jobs=${picked.join(",")}`)}>Compare{picked.length >= 2 ? ` ${picked.length} runs` : " (tick two or more)"}</button></div>
       <div className="tablewrap"><table>
-        <thead><tr><th>Started</th><th>Model</th><th>Dataset</th><th>Trainer</th><th>Status</th><th /></tr></thead>
+        <thead><tr><th /><th>Started</th><th>Model</th><th>Dataset</th><th>Trainer</th><th>Status</th><th /></tr></thead>
         <tbody>{jobs.map((j) => (
-          <tr key={j.id}><td>{(j.started || j.created).replace("T", " ").slice(0, 16)}</td><td>{j.model_name}</td><td>{j.dataset_name}</td><td>{j.trainer}</td>
+          <tr key={j.id}><td><input type="checkbox" aria-label={`Compare ${j.model_name}`} checked={picked.includes(j.id)} onChange={(e) => setPicked(e.target.checked ? [...picked, j.id] : picked.filter((x) => x !== j.id))} /></td>
+            <td>{(j.started || j.created).replace("T", " ").slice(0, 16)}</td><td>{j.model_name}</td><td>{j.dataset_name}</td><td>{j.trainer}</td>
             <td><Badge kind={j.status === "done" ? "ok" : j.status === "error" ? "bad" : j.status === "running" ? "accent" : "warn"}>{j.status}</Badge></td>
             <td><Link to={`/jobs/${j.id}`}>Open</Link></td></tr>))}
-          {!jobs.length && <tr><td colSpan={6} className="muted">No jobs yet.</td></tr>}</tbody></table></div>
+          {!jobs.length && <tr><td colSpan={7} className="muted">No jobs yet.</td></tr>}</tbody></table></div>
     </Page>
   );
 }

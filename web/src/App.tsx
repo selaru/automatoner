@@ -6,6 +6,7 @@ import Models from "./pages/Models";
 import Datasets from "./pages/Datasets";
 import Train from "./pages/Train";
 import JobPage from "./pages/JobPage";
+import Compare from "./pages/Compare";
 import Doctor from "./pages/Doctor";
 import Settings from "./pages/Settings";
 
@@ -65,6 +66,7 @@ export default function App() {
           <Route path="/datasets" element={<Datasets />} />
           <Route path="/train" element={<Train />} />
           <Route path="/jobs/:id" element={<JobPage />} />
+          <Route path="/compare" element={<Compare />} />
           <Route path="/doctor" element={<Doctor />} />
           <Route path="/settings" element={<Settings />} />
         </Routes>

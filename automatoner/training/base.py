@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
@@ -40,6 +40,11 @@ def field_(key: str, label: str, type_: str, default: Any, *, help: str = "", mi
 
 def write_manifest(ctx: TrainContext, manifest: dict[str, Any]) -> None:
     manifest = {"job_id": ctx.job_id, "category": ctx.category, "model_id": ctx.model["id"], **manifest}
+    fz = ctx.dataset.get("featurizer")
+    if fz:  # the dataset was built from request logs: the recipe for its rows travels with the model
+        (ctx.out_dir / "featurizer.json").write_text(json.dumps(fz, indent=2), encoding="utf-8")
+        manifest["artifacts"] = {**manifest.get("artifacts", {}), "featurizer": "featurizer.json"}
+        manifest["featurizer"] = fz
     (ctx.out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
 

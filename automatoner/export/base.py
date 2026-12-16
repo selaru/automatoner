@@ -2,11 +2,10 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import shutil
 import sys
 import zipfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +14,7 @@ FRIENDLY = {
     "onnx": "Needs an ONNX model.", "hf_model": "Needs full fine-tuned language-model weights.", "tokenizer": "Needs a tokenizer file.",
     "cact": "Needs a Cactus .cact model (train with Needle or Whistle).", "joblib": "Needs a scikit-learn bundle.",
     "features": "Needs a feature description.", "inference": "Needs an inference description.", "torchscript": "Needs a PyTorch model.",
+    "featurizer": "Needs a model trained on a dataset built from request logs.",
 }
 
 

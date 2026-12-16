@@ -1,0 +1,21 @@
+id: waf-bot-blocker
+name: WAF bot blocker
+blurb: Tells bots from shoppers per client IP and minute, from simulated AWS WAF logs, and exports an automaton that counts, challenges or blocks them in AWS WAF. Starts in count mode.
+category: tabular_classification
+model: lightgbm
+trainer: lightgbm
+dataset:
+  name: WAF traffic demo data
+  spec:
+    kind: traffic
+    format: waf
+    duration_minutes: 120
+    seed: 3
+    window_seconds: 60
+    min_requests: 5
+    label_names: [legit, bot]
+    actors: {shopper: 1500, busy_shopper: 40, app_user: 200, scraper: 15, stealth_scraper: 10, credential_stuffer: 8, flood: 4}
+train: {n_estimators: 150, num_leaves: 15, max_false_positive_rate: 0.005, block_max_false_positive_rate: 0.001}
+export:
+  exporter: waf_blocker
+  options: {function_name: waf-bot-blocker, block_minutes: 60, min_flagged_windows: 2}

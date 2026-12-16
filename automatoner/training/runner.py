@@ -70,6 +70,10 @@ def create(model_id: str, dataset_id: str, trainer: str | None, category: str | 
     if not catalogue.is_ready(model_id):
         raise JobError(f"{entry['name']} is not downloaded yet. Download it from the Models page first.")
 
+    limit = config.max_running_jobs()
+    if limit and running_count() >= limit:
+        raise JobError(f"{limit} training job{'s are' if limit != 1 else ' is'} already running, which is the limit. "
+                       "Wait for one to finish, or raise the limit in Settings.")
     cfg = defaults_for(trainer, category, entry)
     cfg.update(user_config or {})
     job_id = util.new_id("job-")
@@ -103,6 +107,10 @@ def _launch(job_id: str) -> None:
     threading.Thread(target=_monitor, args=(job_id, proc), daemon=True, name=f"job-{job_id}").start()
 
 
+def _open(doc: dict[str, Any]) -> bool:
+    return doc.get("status") in ("queued", "running")
+
+
 def _worker_alive(pid: int | None) -> bool:
     if not pid:
         return False
@@ -130,7 +138,8 @@ def _finalize(job_id: str, code: int | None = None) -> dict[str, Any] | None:
     if status["status"] == "done" and mf.exists():
         m = json.loads(mf.read_text(encoding="utf-8"))
         summary = {"metrics": m.get("metrics"), "size_bytes": m.get("size_bytes"), "artifacts": list((m.get("artifacts") or {}).keys())}
-    return db.update("jobs", job_id, status=status["status"], error=status.get("error"), finished=util.now_iso(), summary=summary)
+    # only a job that is still open is closed here: a cancel that landed in the meantime keeps its status
+    return db.update("jobs", job_id, only_if=_open, status=status["status"], error=status.get("error"), finished=util.now_iso(), summary=summary)
 
 
 def _monitor(job_id: str, proc: subprocess.Popen) -> None:
@@ -152,19 +161,47 @@ def refresh(job_id: str) -> dict[str, Any] | None:
     return doc
 
 
+def running_count() -> int:
+    """Jobs that are really running now; records left open by a worker that died are settled first."""
+    return sum(1 for j in db.list_("jobs") if j["status"] in ("queued", "running") and _open(refresh(j["id"]) or {}))
+
+
+def wait_for_slot(should_stop: Any = lambda: False, timeout: float = 86400) -> None:
+    """Block until a training job may start. For pipelines that start jobs themselves and should queue up, not fail."""
+    t0 = time.time()
+    limit = config.max_running_jobs()
+    while limit and running_count() >= limit:
+        if should_stop():
+            raise RuntimeError("cancelled")
+        if time.time() - t0 > timeout:
+            raise RuntimeError("timed out waiting for a free training slot")
+        time.sleep(1.0)
+
+
 def list_jobs() -> list[dict[str, Any]]:
     return [refresh(j["id"]) or j for j in db.list_("jobs")]
 
 
 def cancel(job_id: str) -> bool:
+    """Stop a job's worker. True only for the call that cancelled it, not for a job that had already ended."""
     with _lock:
         proc = _procs.get(job_id)
     doc = db.get("jobs", job_id) or {}
     pid = proc.pid if proc is not None and proc.poll() is None else (doc.get("pid") if _worker_alive(doc.get("pid")) else None)
     if pid is None:
         return False
+    was_open = False
+
+    def still_open(current: dict[str, Any]) -> bool:
+        nonlocal was_open
+        was_open = _open(current)
+        return was_open
+
+    # the stored status alone cannot tell: it also reads "cancelled" when an earlier cancel's worker is still exiting
+    db.update("jobs", job_id, only_if=still_open, status="cancelled")
+    if not was_open:
+        return False
     audit.record("job.cancel", job=job_id)
-    db.update("jobs", job_id, status="cancelled")
     try:
         import psutil
         parent = psutil.Process(pid)

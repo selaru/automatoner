@@ -2,13 +2,10 @@ import json
 import subprocess
 import sys
 
-import numpy as np
-import pandas as pd
 import pytest
 
 from automatoner import config
 from automatoner.export import service as exports
-from automatoner.store import db
 from automatoner.training import runner
 from conftest import needs_text, wait_job, wait_task
 
@@ -63,7 +60,7 @@ def test_lambda_zip_contains_only_what_lambda_needs(anomaly_dataset):
         names = set(z.namelist())
     assert {"handler.py", "z.zip", "model.onnx"} <= names
     with zipfile.ZipFile(config.exports_dir() / export_id / "package" / "z.zip") as inner:
-        assert set(inner.namelist()) == {"handler.py", "model.onnx", "features.json", "inference.json"}
+        assert set(inner.namelist()) == {"handler.py", "scoring.py", "model.onnx", "features.json", "inference.json"}
 
 
 def test_joblib_bundle_predicts(classification_dataset):

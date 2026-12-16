@@ -6,7 +6,7 @@ import sqlite3
 import threading
 import time
 from contextlib import contextmanager
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from .. import config
 
@@ -48,13 +48,29 @@ def get(kind: str, id: str) -> dict[str, Any] | None:
     return json.loads(row[0]) if row else None
 
 
-def update(kind: str, id: str, **fields: Any) -> dict[str, Any] | None:
-    doc = get(kind, id)
-    if doc is None:
-        return None
-    doc.update(fields)
-    put(kind, id, doc)
-    return doc
+def update(kind: str, id: str, *, only_if: Callable[[dict[str, Any]], bool] | None = None, **fields: Any) -> dict[str, Any] | None:
+    """Merge fields into a document in one transaction, so two writers cannot overwrite each other's changes.
+
+    With `only_if`, the change is made only when the stored document passes the test at that moment (for example
+    "still running"). Returns the stored document after the call, changed or not; None when there is none.
+    """
+    assert kind in KINDS
+    with _conn() as c:
+        c.execute("BEGIN IMMEDIATE")  # take the write lock before reading
+        try:
+            row = c.execute(f"SELECT doc FROM {kind} WHERE id=?", (id,)).fetchone()
+            if row is None:
+                c.rollback()
+                return None
+            doc = json.loads(row[0])
+            if only_if is None or only_if(doc):
+                doc.update(fields)
+                c.execute(f"UPDATE {kind} SET doc=? WHERE id=?", (json.dumps(doc), id))
+            c.commit()
+            return doc
+        except BaseException:
+            c.rollback()
+            raise
 
 
 def list_(kind: str) -> list[dict[str, Any]]:

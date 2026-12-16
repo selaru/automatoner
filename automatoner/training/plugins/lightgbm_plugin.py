@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from typing import Any
 
-import numpy as np
 
 from .. import tabular_common as tc
 from ..base import TrainContext, dir_size, field_, write_manifest
@@ -22,6 +21,8 @@ class LightGBMPlugin:
                 field_("num_leaves", "Leaves per tree", "int", 31, min=4, max=256, help="Smaller keeps the model under a few MB."),
                 field_("balanced", "Balance classes", "bool", True),
                 field_("early_stopping", "Early stopping rounds", "int", 30, min=0, max=500, help="Uses the validation split. 0 turns it off."),
+                *tc.decision_fields(),
+                *tc.feature_fields(),
                 field_("seed", "Random seed", "int", 42, advanced=True)]
 
     def run(self, ctx: TrainContext) -> dict[str, Any]:
@@ -61,13 +62,7 @@ class LightGBMPlugin:
         for i, v in enumerate(next(iter(history.values()), {}).get("multi_logloss") or next(iter(history.values()), {}).get("binary_logloss") or []):
             ctx.emit(step=i + 1, valid_loss=float(v))
 
-        metrics: dict[str, Any] = {}
-        for name, df in (("valid", valid), ("test", test)):
-            if df is not None:
-                y = df[label].astype(str).map(idx).fillna(-1).astype(int).to_numpy()
-                keep = y >= 0
-                proba = model.predict_proba(spec.transform(df)[keep])
-                metrics[name] = tc.classification_metrics(y[keep], proba.argmax(1), proba, classes)
+        inference, metrics, extras = tc.evaluate_classifier(ctx, classes, spec, splits, label, model.predict_proba)
         ctx.emit(stage="evaluated", **{f"{k}_{m}": v for k, d in metrics.items() for m, v in d.items() if isinstance(v, (int, float))})
 
         onx = onnxmltools.convert_lightgbm(model, initial_types=[("input", FloatTensorType([None, spec.dim]))], zipmap=False, target_opset=15)
@@ -83,14 +78,14 @@ class LightGBMPlugin:
 
         out = ctx.out_dir
         (out / "model.onnx").write_bytes(onx.SerializeToString())
-        inference = {"mode": "classification", "onnx_output": prob_name, "classes": classes}
+        inference["onnx_output"] = prob_name
         joblib.dump({"model": model, "features": spec.to_dict(), "inference": inference}, out / "model.joblib")
         tc.save_json(out / "features.json", spec.to_dict())
         tc.save_json(out / "inference.json", inference)
         write_manifest(ctx, {"trainer": self.id, "algorithm": "lightgbm", "best_iteration": int(getattr(model, "best_iteration_", 0) or 0),
                              "artifacts": {"onnx": "model.onnx", "joblib": "model.joblib", "features": "features.json", "inference": "inference.json"},
                              "inference": inference, "metrics": metrics, "parity": parity, "size_bytes": dir_size(out),
-                             "onnx_bytes": (out / "model.onnx").stat().st_size})
+                             "onnx_bytes": (out / "model.onnx").stat().st_size, **extras})
         return metrics
 
 

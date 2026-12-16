@@ -128,14 +128,27 @@ def start_download(model_id: str) -> dict[str, Any]:
     return {"task_id": t.id}
 
 
-def add_dataset_file(path: str | Path, name: str, category: str, label_column: str | None = None, options: dict[str, Any] | None = None) -> dict[str, Any]:
+def add_dataset_file(path: str | Path, name: str, category: str, label_column: str | None = None, options: dict[str, Any] | None = None,
+                     labels_path: str | Path | None = None) -> dict[str, Any]:
+    """Import one file. With options["featurizer"] the file (or every file in a folder) is read as request logs, and
+    labels_path may name a CSV of ip,label."""
     p = Path(path).expanduser()
-    if not p.is_file():
-        raise ValueError(f"{p} is not a file")
     opts = dict(options or {})
     if label_column:
         opts["label_column"] = label_column
-    return dataset_summary(datasets.import_upload(name, category, [(p.name, p.read_bytes())], opts))
+    if opts.get("featurizer") and p.is_dir():
+        files = [(f.name, f.read_bytes()) for f in sorted(p.iterdir()) if f.is_file() and not f.name.startswith(".")]
+    elif p.is_file():
+        files = [(p.name, p.read_bytes())]
+    else:
+        raise ValueError(f"{p} is not a file")
+    if labels_path:
+        lp = Path(labels_path).expanduser()
+        if not lp.is_file():
+            raise ValueError(f"{lp} is not a file")
+        files.append(("labels.csv", lp.read_bytes()))
+        opts["labels_file"] = "labels.csv"
+    return dataset_summary(datasets.import_upload(name, category, files, opts))
 
 
 def start_generation(name: str, category: str, spec: dict[str, Any], provider: str | None = None, model: str | None = None) -> dict[str, Any]:
@@ -145,6 +158,9 @@ def start_generation(name: str, category: str, spec: dict[str, Any], provider: s
 
 def generation_size(category: str, spec: dict[str, Any]) -> int:
     """How many examples a generation request would produce, for limits."""
+    if category.startswith("tabular") and spec.get("kind") == "traffic":
+        from .datasets.synth import traffic
+        return traffic.estimate_rows(spec)
     if category.startswith("tabular"):
         return int(spec.get("rows", 5000))
     if category == "text_classification":

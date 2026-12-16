@@ -115,6 +115,9 @@ def run(recipe_id: str, params: dict[str, Any] | None = None, provider: str | No
         task.set(0.3)
 
         task.say("step 3/4: training")
+        if config.max_running_jobs() and runner.running_count() >= config.max_running_jobs():
+            task.set(message="waiting for a free training slot")
+            runner.wait_for_slot(lambda: task.cancelled)
         job = runner.create(entry["id"], ds_id, recipe.get("trainer"), recipe["category"], _subst(recipe.get("train", {}), params))
         result["job_id"] = job["id"]
         while (db.get("jobs", job["id"]) or {}).get("status") in ("queued", "running"):
