@@ -183,14 +183,24 @@ def list_jobs() -> list[dict[str, Any]]:
 
 
 def cancel(job_id: str) -> bool:
+    """Stop a job's worker. True only for the call that cancelled it, not for a job that had already ended."""
     with _lock:
         proc = _procs.get(job_id)
     doc = db.get("jobs", job_id) or {}
     pid = proc.pid if proc is not None and proc.poll() is None else (doc.get("pid") if _worker_alive(doc.get("pid")) else None)
     if pid is None:
         return False
-    if (db.update("jobs", job_id, only_if=_open, status="cancelled") or {}).get("status") != "cancelled":
-        return False  # it finished while we were looking
+    was_open = False
+
+    def still_open(current: dict[str, Any]) -> bool:
+        nonlocal was_open
+        was_open = _open(current)
+        return was_open
+
+    # the stored status alone cannot tell: it also reads "cancelled" when an earlier cancel's worker is still exiting
+    db.update("jobs", job_id, only_if=still_open, status="cancelled")
+    if not was_open:
+        return False
     audit.record("job.cancel", job=job_id)
     try:
         import psutil

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -329,6 +330,24 @@ def test_a_cancel_is_not_overwritten_by_the_worker_exiting(anomaly_dataset):
     # the monitor thread sees the worker die with a non-zero code; that must not turn "cancelled" into "error"
     assert runner._finalize(job["id"], 1)["status"] == "cancelled"
     assert wait_job(job["id"])["status"] == "cancelled" and runner.cancel(job["id"]) is False
+
+
+def test_only_one_cancel_counts_while_the_worker_is_still_exiting():
+    """A cancelled job's process can look alive for a moment. A second cancel then must report False and signal nobody."""
+    worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    try:
+        db.put("jobs", "job-exiting", {"id": "job-exiting", "status": "cancelled", "pid": worker.pid, "created": "2026-01-01"})
+        runner._procs["job-exiting"] = worker
+        assert runner.cancel("job-exiting") is False and worker.poll() is None
+
+        db.update("jobs", "job-exiting", status="running")
+        with ThreadPoolExecutor(4) as pool:
+            assert sorted(pool.map(runner.cancel, ["job-exiting"] * 4)) == [False, False, False, True]
+        assert db.get("jobs", "job-exiting")["status"] == "cancelled" and worker.wait(timeout=10) is not None
+    finally:
+        runner._procs.pop("job-exiting", None)
+        worker.kill()
+        db.delete("jobs", "job-exiting")
 
 
 def test_work_left_half_done_is_settled_when_the_server_starts():
