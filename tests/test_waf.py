@@ -535,8 +535,18 @@ def test_in_a_swarm_the_orders_come_from_parameter_store_and_fail_safe(aws):
     clients = waf.at("count")
     assert clients and not waf.at("block")
 
-    ssm.values = {f"{base}/mode": "block", f"{base}/scraper/mode": "count"}
-    assert aws["run"](env, at=60)["ceiling"] == "count", "the lower of the swarm's mode and its own"
+    # blocking has to be permitted: without max-mode, a swarm set to block gets as far as challenge and no further
+    ssm.values = {f"{base}/mode": "block"}
+    capped = aws["run"](env, at=60)
+    assert capped["ceiling"] == "challenge" and "max-mode (absent" in capped["limited_by"] and capped["problems"] == [] and not waf.at("block")
+    ssm.values[f"{base}/max-mode"] = "count"
+    low = aws["run"](env, at=60)
+    assert low["ceiling"] == "count" and low["limited_by"] == f"{base}/max-mode"
+    ssm.values[f"{base}/max-mode"] = "block"
+
+    ssm.values[f"{base}/scraper/mode"] = "count"
+    own = aws["run"](env, at=60)
+    assert own["ceiling"] == "count" and own["limited_by"] == f"{base}/scraper/mode", "the lowest of the three"
     ssm.values[f"{base}/scraper/mode"] = "block"
     s = aws["run"](env, at=60)
     assert s["ceiling"] == "block" and s["orders"] == "parameter-store" and waf.at("block") == clients
@@ -563,7 +573,7 @@ def test_in_a_swarm_the_orders_come_from_parameter_store_and_fail_safe(aws):
 
 def test_swarm_allowlist_and_overrides_release_and_force_clients(aws):
     ssm, waf, env = aws["ssm"], aws["wafv2"], {"SWARM": "s", "MODE": "block"}
-    ssm.values = {"/automaton/s/mode": "block"}
+    ssm.values = {"/automaton/s/mode": "block", "/automaton/s/max-mode": "block"}
     first = aws["run"](env)
     victim, other = first["new_actions"][0]["ip"], first["new_actions"][1]["ip"]
     assert waf_blocker._cidr(victim) in waf.at("block")
@@ -626,13 +636,13 @@ def automaton_package(bot_job):
 
 def test_every_run_reports_a_heartbeat_and_each_decision_as_an_event(aws, automaton_package):
     events, env = aws["events"], {"EVENT_BUS": "default", "SWARM": "prod-alb-shop"}
-    aws["ssm"].values = {"/automaton/prod-alb-shop/mode": "block"}
+    aws["ssm"].values = {"/automaton/prod-alb-shop/mode": "block", "/automaton/prod-alb-shop/max-mode": "block"}
     s = aws["run"](env, folder=str(automaton_package / "src"))
     assert s["events_failed"] == 0 and {src for _, _, src, _ in events.sent} == {"automaton.swarm"} and {bus for *_, bus in events.sent} == {"default"}
     beat = events.of("Heartbeat")[0]
     assert beat["protocol"] == 1 and beat["swarm"] == "prod-alb-shop" and beat["automaton"] == "scraper" and beat["ceiling"] == "block"
     assert beat["requests"] == s["requests"] and beat["new_actions"] == len(s["new_actions"]) and beat["acting_on"]["block"] == len(s["new_actions"])
-    assert beat["inputs"]["feature_shift"] >= 0 and beat["orders"] == "parameter-store"
+    assert beat["inputs"]["feature_shift"] >= 0 and beat["orders"] == "parameter-store" and beat["limited_by"] == "nothing"
     identity = json.loads((automaton_package / "src" / "identity.json").read_text())
     assert beat["model"]["sha256"] == identity["sha256"] and len(identity["sha256"]) == 64 and beat["model"]["job_id"] == identity["job_id"]
     added = events.of("ActionAdded")

@@ -1,7 +1,8 @@
 # Automaton swarms for AWS WAF: technical design
 
 Status: draft 5, 2026-12-15. Phase 0 (the automaton's side: the switch, three levels, events) is built in Automatoner
-and specified in [swarm-protocol.md](swarm-protocol.md). The swarm manager, phases 1 and later, is not built.
+and specified in [swarm-protocol.md](swarm-protocol.md). Phase 1 (the manager: `automatonctl`, the swarm base, operator
+policies) is built in `../swarm-manager`. Neither has been applied to an AWS account yet. Phases 2 and later are not built.
 
 Draft 1 had a central "warden" per swarm that combined the automatons' verdicts and was the only writer to WAF. That
 is gone from the first version: the automatons are specialists, so there is nothing to combine. See
@@ -163,10 +164,13 @@ effect at the automatons' next run (within a minute), and Parameter Store keeps 
 |---|---|---|
 | `/automaton/SWARM/mode` | `paused`, `count`, `challenge`, `block` | The most any automaton in the swarm may do |
 | `/automaton/SWARM/NAME/mode` | the same four, or absent | The most this one automaton may do |
+| `/automaton/SWARM/max-mode` | the same four, or absent | What the swarm is permitted at most. Writable by fewer people. Absent means it may challenge but not block |
 | `/automaton/SWARM/allowlist` | addresses and CIDR ranges | Never acted on, by any automaton |
 | `/automaton/SWARM/overrides` | client, `allow` or `block`, until when, who, why | Manual decisions with an expiry |
 
-An automaton's **effective ceiling** is the lower of the swarm's mode and its own. `paused` is the kill switch: the
+An automaton's **effective ceiling** is the lowest of the three modes. `max-mode` is how blocking gets its own,
+more senior permission: IAM cannot distinguish values of one parameter, so the permission to block is a separate
+parameter that only some people can write. `paused` is the kill switch: the
 automaton empties its IP sets and only sends a heartbeat. A new automaton is deployed with its own mode set to
 `count`, so it can be watched before it is trusted.
 
@@ -273,7 +277,8 @@ even when made in the console. One channel per environment is the suggested defa
 
 ## The manager
 
-A separate tool with its own repository. Working name: `swarmctl`.
+A separate tool with its own repository. Its command is `automatonctl`. Phase 1 is designed in detail in
+[swarm-manager-phase1.md](swarm-manager-phase1.md), which supersedes this section where they differ (it adds a small roster table).
 
 **1. The swarm base**, a Terraform module, applied once per account and region that has swarms: the event bus rule
 and log group, the queue and Slack notifier, the alarms. Terraform is the only infrastructure tool in use, so the
@@ -283,16 +288,16 @@ parameters, which the CLI does.
 **2. The CLI.** Works against one account with ordinary credentials, or across accounts through the hub's roles.
 
 ```
-swarmctl create prod-alb-shop --mode count      # writes the swarm's parameters
-swarmctl list                                   # swarms, their mode, automatons alive and silent
-swarmctl status prod-alb-shop                   # automatons, ceilings, last runs, clients at each level
-swarmctl mode prod-alb-shop challenge           # paused | count | challenge | block
-swarmctl mode prod-alb-shop scraper-v3 count    # one automaton
-swarmctl pause prod-alb-shop                    # the kill switch
-swarmctl allow prod-alb-shop 198.51.100.0/24 --until 2027-01-31 --why "partner crawler"
-swarmctl unblock prod-alb-shop 203.0.113.9 --why "customer report"
-swarmctl trace prod-alb-shop 203.0.113.9        # every action, override and label for this client, in order
-swarmctl labels prod-alb-shop --since 30d --out labels.csv
+automatonctl create prod-alb-shop --mode count      # writes the swarm's parameters
+automatonctl list                                   # swarms, their mode, automatons alive and silent
+automatonctl status prod-alb-shop                   # automatons, ceilings, last runs, clients at each level
+automatonctl mode prod-alb-shop challenge           # paused | count | challenge | block
+automatonctl mode prod-alb-shop scraper-v3 count    # one automaton
+automatonctl pause prod-alb-shop                    # the kill switch
+automatonctl allow prod-alb-shop 198.51.100.0/24 --until 2027-01-31 --why "partner crawler"
+automatonctl unblock prod-alb-shop 203.0.113.9 --why "customer report"
+automatonctl trace prod-alb-shop 203.0.113.9        # every action, override and label for this client, in order
+automatonctl labels prod-alb-shop --since 30d --out labels.csv
 ```
 
 `list` and `status` are built from the parameters and the latest heartbeats in the log. There is no database to keep.
@@ -336,7 +341,7 @@ behaves as it does today.
 | Phase | Where | What | Result |
 |---|---|---|---|
 | 0, **built** | Automatoner | The switch, events, three levels | An automaton you can pause and cap from the console, with a trace |
-| 1 | Manager | Swarm base Terraform module, Slack notifier, CLI: create, list, status, mode, pause, allow, unblock, trace | One account, fully usable |
+| 1, **built** | Manager | Swarm base Terraform module, Slack notifier, CLI: create, list, status, mode, pause, allow, unblock, trace | One account, fully usable |
 | 2 | Automatoner | Label harvesting; manager: `labels` export | The retraining loop |
 | 3 | Automatoner | Grouping by fingerprint within a range, range actions | Catches rotating bots |
 | 4 | Manager | Hub: roles, central bus, one Slack notifier | The whole organisation from one place |
@@ -365,7 +370,8 @@ automatons' contract much: they would report proposed actions instead of writing
    real sample before phase 3. CloudFront and ALB web ACLs may differ.
 2. **One web ACL, mixed traffic.** While one web ACL still fronts every CloudFront distribution, an automaton sees all
    of them mixed. The featurizer may need a host filter so a model can be scoped to one group of services before the split.
-3. **Who may raise a swarm to block.** One operator, or two-person approval for production?
+3. **Who may raise a swarm to block.** Decided: whoever may write `/automaton/SWARM/max-mode`, a separate and
+   narrower permission than everyday control. Which group that is remains yours to choose.
 4. **CloudFront scope.** IP set changes for CloudFront web ACLs propagate globally and can take longer than regional
    ones. Reaction time for those swarms needs measuring.
 5. **Several rule groups per web ACL.** Each automaton adds its own rule group, and each uses web ACL capacity. With

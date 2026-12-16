@@ -13,9 +13,11 @@ or `count` when CHALLENGE is off. What is wanted is then capped by the automaton
 
 The ceiling is the most this automaton may do: paused, count, challenge or block.
   alone       it is the MODE setting
-  in a swarm  it is the lower of /automaton/SWARM/mode and /automaton/SWARM/NAME/mode in Parameter Store, read every
-              run. /automaton/SWARM/allowlist and /automaton/SWARM/overrides are read too. If they cannot be read,
-              the last values seen are used for ten minutes, then the ceiling falls to count.
+  in a swarm  it is the lowest of three Parameter Store entries, read every run: /automaton/SWARM/mode (the swarm),
+              /automaton/SWARM/NAME/mode (this automaton) and /automaton/SWARM/max-mode (what the swarm is permitted
+              at most, meant to be writable only by a more senior role). Without max-mode a swarm may challenge but
+              not block. /automaton/SWARM/allowlist and /automaton/SWARM/overrides are read too. If they cannot be
+              read, the last values seen are used for ten minutes, then the ceiling falls to count.
 Changing the ceiling moves clients between the IP sets at the next run; `paused` empties them. See swarm-protocol.md.
 
 How it is triggered:
@@ -137,11 +139,12 @@ def orders(cfg: dict, now: float) -> dict:
     Alone, that is its own settings. In a swarm it comes from Parameter Store, and never gets more permissive because
     the parameters could not be read or made no sense.
     """
-    out = {"ceiling": cfg["mode"], "allow": list(cfg["allow"]), "force": [], "source": "settings", "problems": []}
+    out = {"ceiling": cfg["mode"], "limited_by": "its MODE setting", "allow": list(cfg["allow"]), "force": [], "source": "settings", "problems": []}
     if not cfg["swarm"]:
         return out
     base = f"/automaton/{cfg['swarm']}"
-    names = {f"{base}/mode": "swarm_mode", f"{base}/{cfg['name']}/mode": "own_mode", f"{base}/allowlist": "allowlist", f"{base}/overrides": "overrides"}
+    names = {f"{base}/mode": "swarm_mode", f"{base}/{cfg['name']}/mode": "own_mode", f"{base}/max-mode": "max_mode",
+             f"{base}/allowlist": "allowlist", f"{base}/overrides": "overrides"}
     try:
         got = _client("ssm").get_parameters(Names=list(names))
         values = {names[p["Name"]]: p["Value"] for p in got.get("Parameters", []) if p["Name"] in names}
@@ -150,25 +153,30 @@ def orders(cfg: dict, now: float) -> dict:
     except Exception as e:  # noqa: BLE001 - whatever went wrong, the answer is the same: do not act on fresh air
         seen = _STATE.get("orders")
         if not seen or seen[1:3] != (cfg["swarm"], cfg["name"]) or now - seen[0] > ORDERS_TTL:
-            out.update(ceiling="count", source="fallback", problems=[f"orders could not be read ({type(e).__name__}); counting only"])
+            out.update(ceiling="count", limited_by="orders that could not be read", source="fallback",
+                       problems=[f"orders could not be read ({type(e).__name__}); counting only"])
             return out
         values = seen[3]
         out.update(source="cached", problems=[f"orders could not be read ({type(e).__name__}); using the ones from {int(now - seen[0])} s ago"])
 
-    ceiling = "block"
-    for key in ("swarm_mode", "own_mode"):
-        if key not in values:
-            if key == "swarm_mode":  # a swarm nobody has created yet has given no permission to act
-                ceiling = "count"
-                out["problems"].append(f"{base}/mode does not exist; counting only")
-            continue
-        mode = values[key].strip().lower()
-        if mode not in RANK:
-            out["problems"].append(f"{key.replace('_', ' ')} is {values[key]!r}, not one of {list(MODES)}; counting only")
+    # The lowest of three wins. Listed strictest-owner first, so on a tie the report names the more senior limit.
+    ceiling, limited_by = "block", "nothing"
+    for key, path in (("max_mode", f"{base}/max-mode"), ("swarm_mode", f"{base}/mode"), ("own_mode", f"{base}/{cfg['name']}/mode")):
+        if key in values:
+            mode = values[key].strip().lower()
+            if mode not in RANK:
+                out["problems"].append(f"{path} is {values[key]!r}, not one of {list(MODES)}; counting only")
+                mode = "count"
+        elif key == "max_mode":   # blocking has to be permitted by whoever may write max-mode; nobody has
+            mode, path = "challenge", f"{path} (absent: blocking is not permitted)"
+        elif key == "swarm_mode":  # a swarm nobody has created yet has given no permission to act
             mode = "count"
+            out["problems"].append(f"{path} does not exist; counting only")
+        else:
+            continue               # no entry of its own: no cap of its own
         if RANK[mode] < RANK[ceiling]:
-            ceiling = mode
-    out["ceiling"] = ceiling
+            ceiling, limited_by = mode, path
+    out["ceiling"], out["limited_by"] = ceiling, limited_by
     nets, bad = _networks(values.get("allowlist", ""))
     out["allow"] += nets
     if bad:
@@ -414,7 +422,8 @@ def run(event=None, env=None, now: float | None = None, folder: str | None = Non
         results = scorer.score(rows)
         wanted, spared = decide(rows, results, cfg, order["allow"])
 
-    summary = {"automaton": cfg["name"], "swarm": cfg["swarm"] or None, "trigger": trigger, "ceiling": ceiling, "orders": order["source"],
+    summary = {"automaton": cfg["name"], "swarm": cfg["swarm"] or None, "trigger": trigger, "ceiling": ceiling, "limited_by": order["limited_by"],
+               "orders": order["source"],
                "problems": order["problems"], "challenge": challenge, "dry_run": cfg["dry_run"] or not cfg["table"],
                "requests": len(requests), "skipped_lines": stats.get("skipped", 0), "windows": len(rows),
                "flagged_windows": sum(1 for r in results if r.get("flagged")), "candidates": len(wanted), "spared": len(spared),

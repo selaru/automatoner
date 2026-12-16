@@ -746,9 +746,12 @@ Raising or lowering it moves clients between the IP sets at the next run, within
 `paused` empties every set: that is the off switch.
 
 - **Alone**, the ceiling is the `mode` variable (`Mode` in SAM).
-- **In a swarm**, it is the lower of two Parameter Store entries, `/automaton/SWARM/mode` for the whole swarm and
-  `/automaton/SWARM/NAME/mode` for this automaton. Change either in the console or with
-  `aws ssm put-parameter --overwrite --name /automaton/SWARM/mode --value block`.
+- **In a swarm**, it is the lowest of three Parameter Store entries: `/automaton/SWARM/mode` for the whole swarm,
+  `/automaton/SWARM/NAME/mode` for this automaton, and `/automaton/SWARM/max-mode`, which says what the swarm is
+  permitted at most. Change them in the console or with
+  `aws ssm put-parameter --overwrite --type String --name /automaton/SWARM/mode --value challenge`.
+- **Blocking has to be permitted.** Until `/automaton/SWARM/max-mode` is set to `block`, a swarm gets as far as
+  `challenge` whatever its mode says. Give write access to that one parameter to fewer people than the others.
 
 Challenge is __CHALLENGE_STATE__ in this package (`challenge` variable). Turn it on only for web ACLs that serve
 browsers: an API or app client cannot pass a challenge and would simply stop working.
@@ -819,7 +822,9 @@ A swarm is the set of automatons acting on one web ACL. Joining one changes thre
   pauses or caps every automaton of the swarm.
 - Terraform creates this automaton's own entry, `/automaton/SWARM/NAME/mode`, with the value `count`, and never
   changes it again. Raise it when you trust the automaton.
-- If `/automaton/SWARM/mode` does not exist yet, the automaton only counts.
+- If `/automaton/SWARM/mode` does not exist yet, the automaton only counts. If `/automaton/SWARM/max-mode` does not
+  exist, it may challenge but not block. Each run's log line and heartbeat say which parameter is holding the
+  ceiling down (`limited_by`).
 
 Alone or in a swarm, the automaton sends a `Heartbeat` event every run and an event for every client it starts,
 raises or stops acting on, to the EventBridge bus in `event_bus` (source `automaton.swarm`). Each carries the model's

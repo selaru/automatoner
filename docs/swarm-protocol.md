@@ -31,11 +31,21 @@ and region.
 |---|---|---|
 | `/automaton/SWARM/mode` | `paused`, `count`, `challenge` or `block` | `count`, with a problem reported |
 | `/automaton/SWARM/NAME/mode` | the same | no cap of its own |
+| `/automaton/SWARM/max-mode` | the same | `challenge`: the swarm may not block |
 | `/automaton/SWARM/allowlist` | addresses and CIDR ranges, separated by commas or whitespace | nobody extra is spared |
 | `/automaton/SWARM/overrides` | a JSON list, see below | no manual decisions |
 
-**Ceiling** = the lower of the two modes. Values are trimmed and lower-cased. A value that is not one of the four
+**Ceiling** = the lowest of the three. Values are trimmed and lower-cased. A value that is not one of the four
 counts as `count` and is reported as a problem.
+
+The three exist so that three different sets of people can hold them:
+
+- `mode` is the swarm's everyday setting, for operators.
+- `NAME/mode` caps one automaton, for whoever is rolling it out.
+- `max-mode` is what the swarm is **permitted** at most. Give write access to it to fewer people than the other two,
+  and blocking then needs their decision: until someone sets `max-mode` to `block`, setting `mode` to `block` gets a
+  swarm as far as `challenge` and no further. IAM cannot tell "set to count" from "set to block" on one parameter,
+  which is why the permission is a parameter of its own.
 
 **Overrides** is a JSON list of objects:
 
@@ -105,6 +115,7 @@ One per run, including paused and dry runs.
 | Field | Meaning |
 |---|---|
 | `ceiling` | The ceiling applied |
+| `limited_by` | Which parameter set it: its path, with a note when `max-mode` is absent; `nothing` when all three allow `block`; `its MODE setting` for an automaton working alone |
 | `orders` | Where it came from: `settings` (alone), `parameter-store`, `cached` or `fallback` |
 | `problems` | List of texts: unreadable orders, bad values. Empty when all is well |
 | `trigger` | `scheduled`, `s3_event`, `direct` or `paused` |
@@ -159,6 +170,8 @@ Beyond what it needs alone (its logs, its IP sets, its table):
 
 - `ssm:GetParameters` on `parameter/automaton/SWARM/*`
 - `events:PutEvents` on the bus
+
+An automaton never writes a parameter.
 
 The export's Terraform and SAM grant both when a swarm and a bus are set.
 
